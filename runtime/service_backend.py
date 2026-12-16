@@ -13,13 +13,15 @@ from urllib.parse import urlsplit
 
 if __package__:
     from .config import app_data_dir, resolve_vault, save_user_config, workspace_lock
-    from .service_library import client_integration_status, load_vault_snapshot
+    from .service_library import client_integration_status, load_capture_status, load_vault_snapshot
     from .memory_reader import VaultReader
+    from . import auto_capture
     from . import memory_store as store
 else:  # Flat service directory in the native app bundle
     from config import app_data_dir, resolve_vault, save_user_config, workspace_lock
-    from service_library import client_integration_status, load_vault_snapshot
+    from service_library import client_integration_status, load_capture_status, load_vault_snapshot
     from memory_reader import VaultReader
+    import auto_capture
     import memory_store as store
 
 HOME = Path.home()
@@ -28,6 +30,7 @@ DEFAULT = {
     "provider": "OpenAI Compatible",
     "url": "https://api.openai.com/v1",
     "model": "gpt-4o-mini",
+    "autoCaptureOnOpen": False,
 }
 
 
@@ -51,8 +54,28 @@ def set_setting(db: sqlite3.Connection, key: str, value) -> None:
     )
 
 
-def config(value: dict) -> dict:
-    c = {k: str(value.get(k, "")).strip() for k in DEFAULT}
+def _saved_model_config(db: sqlite3.Connection) -> dict:
+    raw = get_setting(db, "model", DEFAULT)
+    merged = dict(DEFAULT)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    merged["autoCaptureOnOpen"] = bool(merged.get("autoCaptureOnOpen", False))
+    return merged
+
+
+def _db_file_path(db: sqlite3.Connection) -> Path:
+    try:
+        rows = db.execute("PRAGMA database_list").fetchall()
+        for row in rows:
+            if row[1] == "main" and row[2]:
+                return Path(row[2]).resolve()
+    except sqlite3.Error:
+        pass
+    return (BASE / "workspace.sqlite3").resolve()
+
+
+def config(value: dict, *, default_auto_capture: bool = False) -> dict:
+    c = {k: str(value.get(k, "")).strip() for k in ("provider", "url", "model")}
     c["url"] = c["url"].rstrip("/")
     p = urlsplit(c["url"])
     if (
@@ -70,7 +93,67 @@ def config(value: dict) -> dict:
         raise ValueError(
             "Provide provider name, model ID, and a valid HTTPS API base URL (HTTP allowed for localhost)."
         )
+    if "autoCaptureOnOpen" in value:
+        raw_flag = value["autoCaptureOnOpen"]
+        if not isinstance(raw_flag, bool):
+            raise ValueError("autoCaptureOnOpen must be a boolean.")
+        c["autoCaptureOnOpen"] = raw_flag
+    else:
+        c["autoCaptureOnOpen"] = bool(default_auto_capture)
     return c
+
+
+def run_capture_action(
+    cfg: dict,
+    args: dict,
+    key: str,
+    target_vault: Path,
+    workspace_db: Path,
+) -> dict:
+    dry_run = bool(args.get("dry_run", False))
+    l1_only = bool(args.get("l1_only", False))
+    raw_since = args.get("since_hours", 24.0)
+    try:
+        since_hours = float(raw_since)
+    except (TypeError, ValueError):
+        raise ValueError("since_hours must be a valid number.") from None
+    if since_hours <= 0 or since_hours > 24 * 365:
+        raise ValueError("since_hours must be between 0 and 8760.")
+
+    kwargs: dict = {
+        "model_config": {
+            "provider": cfg["provider"],
+            "url": cfg["url"],
+            "model": cfg["model"],
+            "api_key": key or "",
+        },
+        "since_hours": since_hours,
+        "dry_run": dry_run,
+        "l1_only": l1_only,
+    }
+    if "idle_minutes" in args and args["idle_minutes"] is not None:
+        try:
+            idle_minutes = float(args["idle_minutes"])
+        except (TypeError, ValueError):
+            raise ValueError("idle_minutes must be a valid number.") from None
+        if idle_minutes < 0:
+            raise ValueError("idle_minutes cannot be negative.")
+        kwargs["idle_minutes"] = idle_minutes
+    if "clients" in args and args["clients"] is not None:
+        if not isinstance(args["clients"], list):
+            raise ValueError("clients must be a list.")
+        kwargs["clients"] = [str(c).strip() for c in args["clients"] if str(c).strip()]
+    for int_key in ("max_sessions", "max_proposals_per_session", "max_total_proposals"):
+        if int_key in args and args[int_key] is not None:
+            try:
+                val = int(args[int_key])
+            except (TypeError, ValueError):
+                raise ValueError(f"{int_key} must be an integer.") from None
+            if val <= 0:
+                raise ValueError(f"{int_key} must be greater than 0.")
+            kwargs[int_key] = val
+
+    return auto_capture.run_capture(target_vault, workspace_db, **kwargs)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -117,7 +200,8 @@ def snapshot(db: sqlite3.Connection, vault: Path | None = None) -> dict:
         "stats": vault_data["stats"],
         "proposals": proposals,
         "integrations": client_integration_status(HOME),
-        "config": get_setting(db, "model", DEFAULT),
+        "captureStatus": load_capture_status(_db_file_path(db), target_vault),
+        "config": _saved_model_config(db),
         "runtime_mode": "native",
     }
 
@@ -176,7 +260,7 @@ def ai_conflict_check(db, vault_path, proposal_id, key, lang="en", *,
                       lock=contextlib.nullcontext, key_for_url=None):
     with lock():
         proposal = dict(store.pending_proposal(db, proposal_id, vault_path))
-        c = get_setting(db, "model", DEFAULT)
+        c = _saved_model_config(db)
         messages = _review_messages(vault_path, proposal, lang)
         if key_for_url and not key:
             key = key_for_url(db, c["url"])
@@ -211,14 +295,27 @@ def dispatch(
         save_user_config({"vault_path": str(chosen)})
         return {"vault_path": str(chosen)}
     if action == "config":
-        return get_setting(db, "model", DEFAULT)
+        return _saved_model_config(db)
     if action == "validateConfig":
-        return config(a)
+        existing = _saved_model_config(db)
+        payload = dict(existing)
+        payload.update({k: v for k, v in a.items() if k in ("provider", "url", "model", "autoCaptureOnOpen")})
+        return config(payload, default_auto_capture=existing["autoCaptureOnOpen"])
     if action == "saveConfig":
-        c = config(a)
+        existing = _saved_model_config(db)
+        payload = dict(existing)
+        payload.update({k: v for k, v in a.items() if k in ("provider", "url", "model", "autoCaptureOnOpen")})
+        c = config(payload, default_auto_capture=existing["autoCaptureOnOpen"])
         with db:
             set_setting(db, "model", c)
         return c
+    if action == "capture":
+        with lock():
+            cfg = _saved_model_config(db)
+            if key_for_url and not key and not bool(a.get("l1_only", False)):
+                key = key_for_url(db, cfg["url"])
+            db_path = _db_file_path(db)
+        return run_capture_action(cfg, a, key, target_vault, db_path)
     if action == "test":
         with lock():
             c = config(a)
@@ -264,11 +361,12 @@ def dispatch(
     if action == "archiveCard":
         return store.archive_card(target_vault, a["id"])
     if action == "saveProjectMeta":
+        paths_arg = a["paths"] if "paths" in a and a["paths"] is not None else None
         return store.update_project_meta(
             target_vault,
             a["project_id"],
             a.get("aliases", []),
-            a.get("paths", []),
+            paths_arg,
         )
     raise ValueError(f"Unknown action: {action}")
 
@@ -286,7 +384,7 @@ def main():
             return dispatch(db, action, request.get("args", {}), request.get("key", ""))
 
 
-MODEL_ACTIONS = {"test", "review", "reviewProposal"}
+MODEL_ACTIONS = {"test", "review", "reviewProposal", "capture"}
 
 
 def run_stdio():

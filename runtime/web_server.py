@@ -70,9 +70,12 @@ def _open_external(path_str: str, mode: str, vault: Path) -> dict:
     if sys.platform == "darwin":
         subprocess.Popen(["open", "-R", str(target)])
     elif sys.platform == "win32":
-        subprocess.Popen(["explorer", "/select,", str(target)])
+        if target.is_dir():
+            subprocess.Popen(["explorer", str(target)])
+        else:
+            subprocess.Popen(["explorer", "/select,", str(target)])
     else:
-        subprocess.Popen(["xdg-open", str(target.parent)])
+        subprocess.Popen(["xdg-open", str(target if target.is_dir() else target.parent)])
     return {"ok": True}
 
 

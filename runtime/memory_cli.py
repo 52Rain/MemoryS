@@ -1,4 +1,4 @@
-"""CLI entrypoint for MemoryS (init, connect, ui, status, context, search, read, trace, propose)."""
+"""CLI entrypoint for MemoryS (init, connect, ui, capture, status, context, search, read, trace, propose)."""
 from __future__ import annotations
 
 import argparse
@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -18,10 +19,12 @@ if str(_RUNTIME) not in sys.path:
     sys.path.insert(0, str(_RUNTIME))
 
 try:
+    from runtime import auto_capture
     from runtime.config import app_data_dir, config_file, is_memorys_hook, load_user_config, resolve_vault, save_user_config
     from runtime.memory_reader import VaultReader
     from runtime import memory_store as store
 except ImportError:
+    import auto_capture
     from config import app_data_dir, config_file, is_memorys_hook, load_user_config, resolve_vault, save_user_config
     from memory_reader import VaultReader
     import memory_store as store
@@ -91,6 +94,163 @@ def _cursor_snippet(vault: Path) -> dict:
             }
         }
     }
+
+
+def _antigravity_snippets(vault: Path) -> tuple[dict, dict]:
+    py, mcp_script, hook_script = _runtime_paths()
+    mcp_entry = {
+        "command": py,
+        "args": ["-B", mcp_script],
+        "env": {"MEMORYS_VAULT": str(vault)},
+    }
+    hook_cmd = _hook_command(py, hook_script, vault)
+    hook_entry = {
+        "enabled": True,
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": hook_cmd,
+                "timeout": 5,
+            }
+        ],
+    }
+    return mcp_entry, hook_entry
+
+
+def _parse_duration_hours(raw: str) -> float:
+    text = (raw or "").strip().casefold()
+    if not text:
+        return 24.0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mhdw]?)", text)
+    if not m:
+        raise ValueError(f"Invalid --since duration: {raw} (e.g. 24h, 7d, 168h)")
+    val = float(m.group(1))
+    unit = m.group(2) or "h"
+    if unit == "m":
+        return val / 60.0
+    if unit == "h":
+        return val
+    if unit == "d":
+        return val * 24.0
+    if unit == "w":
+        return val * 168.0
+    return val
+
+
+def _parse_duration_minutes(raw: str) -> float:
+    text = (raw or "").strip().casefold()
+    if not text:
+        return 5.0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([smhd]?)", text)
+    if not m:
+        raise ValueError(f"Invalid --idle duration: {raw} (e.g. 5m, 0)")
+    val = float(m.group(1))
+    unit = m.group(2) or "m"
+    if unit == "s":
+        return val / 60.0
+    if unit == "m":
+        return val
+    if unit == "h":
+        return val * 60.0
+    if unit == "d":
+        return val * 1440.0
+    return val
+
+
+def _load_cli_model_config(data_dir: Path, workspace_db: Path) -> dict | None:
+    cfg: dict = {}
+    user_cfg = load_user_config()
+    if isinstance(user_cfg.get("model"), dict):
+        cfg.update(user_cfg["model"])
+    for cfg_path in (data_dir / "config.json",):
+        if cfg_path.is_file():
+            try:
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    if isinstance(raw.get("model"), dict):
+                        cfg.update(raw["model"])
+                    else:
+                        cfg.update(raw)
+            except (OSError, ValueError):
+                pass
+    if workspace_db.is_file():
+        try:
+            conn = sqlite3.connect(f"{workspace_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+            with contextlib.closing(conn):
+                row = conn.execute("SELECT v FROM settings WHERE k='model'").fetchone()
+                if row and row[0]:
+                    parsed = json.loads(row[0])
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            if v and not cfg.get(k):
+                                cfg[k] = v
+        except (sqlite3.Error, ValueError):
+            pass
+    if os.environ.get("MEMORYS_API_URL", "").strip():
+        cfg["url"] = os.environ["MEMORYS_API_URL"].strip()
+    if os.environ.get("MEMORYS_MODEL", "").strip():
+        cfg["model"] = os.environ["MEMORYS_MODEL"].strip()
+    env_key = os.environ.get("MEMORYS_API_KEY", "").strip()
+    if env_key:
+        cfg["api_key"] = env_key
+    return cfg if cfg else None
+
+
+def _format_capture_report(res: dict, *, l1_only: bool = False) -> str:
+    mode_parts = []
+    if res.get("dry_run"):
+        mode_parts.append("dry-run")
+    if l1_only:
+        mode_parts.append("L1-only")
+    mode_label = f" ({' / '.join(mode_parts)})" if mode_parts else ""
+    by_client = res.get("by_client") or {}
+    lines = [
+        f"MemoryS Auto-Capture{mode_label}",
+        (
+            f"- Scanned sessions: {res.get('scanned_sessions', 0)} "
+            f"(Codex {by_client.get('codex', 0)} / Claude {by_client.get('claude', 0)} / "
+            f"Antigravity {by_client.get('antigravity', 0)})"
+        ),
+        (
+            f"- Skipped: {res.get('skipped_active_sessions', 0)} active, "
+            f"{res.get('skipped_unchanged_sessions', 0)} unchanged"
+        ),
+        (
+            f"- L1 matched: {res.get('l1_matched_sessions', 0)}, "
+            f"LLM calls: {res.get('llm_calls', 0)}, "
+            f"redacted secrets: {res.get('redacted_segments', 0)}"
+        ),
+        (
+            f"- Results: created {res.get('created_count', 0)}, "
+            f"deduped {res.get('deduped_count', 0)}"
+        ),
+    ]
+    candidates = res.get("candidates") or []
+    if candidates:
+        lines.append("")
+        lines.append(f"Candidates ({len(candidates)}):")
+        for idx, cand in enumerate(candidates, start=1):
+            status = cand.get("status", "")
+            conf = cand.get("confidence", 0.0)
+            conf_str = f" conf={conf:.2f}" if conf else ""
+            lines.append(
+                f"  {idx}. [{cand.get('client')}] [{cand.get('scope')}] "
+                f"({status}{conf_str}) {cand.get('title')}"
+            )
+            quote = str(cand.get("quote") or "").replace("\n", " ").strip()
+            if quote:
+                lines.append(f"     quote: {quote[:100]}{'…' if len(quote) > 100 else ''}")
+    errors = res.get("errors") or []
+    if errors:
+        lines.append("")
+        lines.append("Warnings / Errors:")
+        for err in errors:
+            lines.append(f"  - {err}")
+        if any("API Key" in str(e) for e in errors):
+            lines.append(
+                "  - Tip: pass MEMORYS_API_KEY in env for L2 distillation, or use --l1-only for 0-token signal preview."
+            )
+    return "\n".join(lines)
 
 
 def _backup_if_exists(path: Path) -> None:
@@ -229,6 +389,33 @@ def _connect_client(client: str, vault: Path, apply: bool, home: Path | None = N
         print(f"  MCP: {cursor_json}")
         return 0
 
+    if client == "antigravity":
+        mcp_entry, hook_entry = _antigravity_snippets(vault)
+        if not apply:
+            print("# Add to ~/.gemini/config/mcp_config.json under mcpServers.memorys:")
+            print(json.dumps({"mcpServers": {"memorys": mcp_entry}}, ensure_ascii=False, indent=2))
+            print("\n# Add to ~/.gemini/config/hooks.json under hooks.memorys-recall:")
+            print(json.dumps({"hooks": {"memorys-recall": hook_entry}}, ensure_ascii=False, indent=2))
+            print("\nRun with --apply to write these files automatically (with .bak backups).")
+            return 0
+        mcp_path = h / ".gemini" / "config" / "mcp_config.json"
+        if not mcp_path.is_file() and (h / ".gemini" / "antigravity" / "mcp_config.json").is_file():
+            mcp_path = h / ".gemini" / "antigravity" / "mcp_config.json"
+        mcp_data = _json_object(mcp_path)
+        mcp_data.setdefault("mcpServers", {})["memorys"] = mcp_entry
+        hooks_path = h / ".gemini" / "config" / "hooks.json"
+        hooks_data = _json_object(hooks_path)
+        hooks_map = hooks_data.setdefault("hooks", {})
+        if not isinstance(hooks_map, dict):
+            raise ValueError(f"Expected hooks object in {hooks_path}.")
+        hooks_map["memorys-recall"] = hook_entry
+        _atomic_write(mcp_path, _json_text(mcp_data))
+        _atomic_write(hooks_path, _json_text(hooks_data))
+        print(f"Connected Antigravity -> {vault}")
+        print(f"  MCP:  {mcp_path}")
+        print(f"  Hook: {hooks_path}")
+        return 0
+
     raise ValueError(f"Unsupported client: {client}")
 
 
@@ -245,13 +432,27 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--demo", action="store_true", help="Populate with sample cards demonstrating temporal supersession")
 
     p_connect = sub.add_parser("connect", help="Print or apply MCP & Hook config for an AI client")
-    p_connect.add_argument("client", choices=["claude", "codex", "cursor"], help="Target client")
+    p_connect.add_argument("client", choices=["claude", "codex", "antigravity", "cursor"], help="Target client")
     p_connect.add_argument("--apply", action="store_true", help="Write configuration to client config files (creates .bak backup)")
 
     p_ui = sub.add_parser("ui", help="Launch local web review & library console (cross-platform)")
     p_ui.add_argument("--ui-dir", type=Path, help="Directory with built app.js and app.css")
     p_ui.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765)")
     p_ui.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
+
+    p_capture = sub.add_parser("capture", help="Scan recent AI session logs and queue candidate memories")
+    p_capture.add_argument("--since", default="24h", help="Lookback window (e.g. 24h, 7d, 168h)")
+    p_capture.add_argument("--idle", default="5m", help="Skip sessions modified within this idle window (e.g. 5m, 0)")
+    p_capture.add_argument(
+        "--client",
+        choices=["all", "codex", "claude", "antigravity"],
+        default="all",
+        help="Filter by client log source",
+    )
+    p_capture.add_argument("--dry-run", action="store_true", help="Preview candidates without mutating SQLite or cursors")
+    p_capture.add_argument("--l1-only", action="store_true", help="Run deterministic L1 signal filter only (0 tokens)")
+    p_capture.add_argument("--limit", type=int, default=30, help="Maximum sessions to scan")
+    p_capture.add_argument("--json", action="store_true", dest="as_json", help="Print JSON summary")
 
     sub.add_parser("status", help="Show active vault path, card counts, and pending proposals")
 
@@ -295,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Saved config to: {cfg_path}")
         print(f"Cards: {len(reader.cards)} | Projects: {len(reader.projects)}")
         print("\nNext steps:")
-        print("  1. Connect your agent:  mem connect claude --apply   (or codex / cursor)")
+        print("  1. Connect your agent:  mem connect claude --apply   (or codex / antigravity / cursor)")
         print("  2. Open review UI:      mem ui")
         return 0
 
@@ -309,6 +510,44 @@ def main(argv: list[str] | None = None) -> int:
             sys.path.insert(0, str(_RUNTIME.parent))
         from runtime.web_server import serve_web_ui
         return serve_web_ui(port=args.port, vault_path=vault, open_browser=not args.no_open, ui_dir=args.ui_dir)
+
+    if args.command == "capture":
+        since_hours = _parse_duration_hours(args.since)
+        idle_minutes = _parse_duration_minutes(args.idle)
+        clients = None if args.client == "all" else [args.client]
+        data_dir = app_data_dir()
+        workspace_db = data_dir / "workspace.sqlite3"
+        model_cfg = None if args.l1_only else _load_cli_model_config(data_dir, workspace_db)
+        if args.dry_run or args.l1_only:
+            res = auto_capture.run_capture(
+                vault,
+                workspace_db,
+                model_config=model_cfg,
+                since_hours=since_hours,
+                idle_minutes=idle_minutes,
+                clients=clients,
+                dry_run=args.dry_run,
+                l1_only=args.l1_only,
+                max_sessions=args.limit,
+            )
+        else:
+            with store.workspace_lock(data_dir):
+                res = auto_capture.run_capture(
+                    vault,
+                    workspace_db,
+                    model_config=model_cfg,
+                    since_hours=since_hours,
+                    idle_minutes=idle_minutes,
+                    clients=clients,
+                    dry_run=False,
+                    l1_only=False,
+                    max_sessions=args.limit,
+                )
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(_format_capture_report(res, l1_only=args.l1_only))
+        return 0 if res.get("ok") else 1
 
     if args.command == "status":
         reader = VaultReader(vault) if vault.is_dir() else None

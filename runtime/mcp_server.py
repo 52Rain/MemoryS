@@ -27,7 +27,10 @@ INSTRUCTIONS = (
     "MemoryS governed knowledge service: search active or historical rules (memory_search), "
     "read full memory cards and supersession chains (memory_read), trace original quotes and sources "
     "(memory_trace), and submit draft proposals to the human review queue (memory_propose). "
-    "Proposals never write directly to the published vault until confirmed by the user in the MemoryS UI."
+    "Proposals never write directly to the published vault until confirmed by the user in the MemoryS UI. "
+    "Call memory_propose proactively ONLY when the user explicitly asks to remember/save a rule or confirms "
+    "a durable cross-session rule, preference, or architectural decision; never call it speculatively for "
+    "one-off Q&A, debugging chatter, or unconfirmed drafts, and never include secrets, tokens, or credentials."
 )
 
 TOOLS = [
@@ -92,7 +95,9 @@ TOOLS = [
         "name": "memory_propose",
         "description": (
             "Submit a draft memory card or revision to the MemoryS pending review queue (does NOT modify the published vault). "
-            "Automatically blocks secrets, tokens, private keys, and 'do not record' directives."
+            "Use ONLY when the user explicitly asks to remember/record a rule or confirms a durable cross-session rule, preference, "
+            "or architectural decision — never for one-off Q&A, debugging chatter, or unconfirmed drafts. "
+            "Never include secrets, API keys, tokens, passwords, or private keys; explicit 'do not record' directives are blocked."
         ),
         "inputSchema": {
             "type": "object",
@@ -122,7 +127,7 @@ TOOLS = [
                 },
                 "client": {
                     "type": "string",
-                    "description": "Optional submitting client name (e.g. Claude Code, Codex, Cursor)",
+                    "description": "Optional submitting client name (e.g. Claude Code, Codex, Antigravity, Cursor)",
                 },
             },
             "required": ["scope", "title", "body"],

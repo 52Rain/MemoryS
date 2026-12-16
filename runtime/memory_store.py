@@ -40,24 +40,48 @@ except ImportError:
     )
 
 
+_ASSIGNMENT_KEYS = (
+    r"(?:api[_-]?key|secret[_-]?key|app[_-]?secret|client[_-]?secret|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|"
+    r"password|passwd|secret|token)"
+)
+
 SECRET_PATTERNS = [
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{24,}"),
+    re.compile(r"(?<![A-Za-z0-9_])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_])sk_(?:live|test)_[A-Za-z0-9]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{32,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])"),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----"),
+    re.compile(r"(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:cli_[a-f0-9]{16,}|t-[a-z0-9]{20,}|u-[a-z0-9]{20,})(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
     re.compile(
-        r"(?:api[_-]?key|secret[_-]?key|access[_-]?token|password|passwd)\s*[:=]\s*['\"]?[A-Za-z0-9/_+=.-]{16,}",
-        re.I,
+        r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"
+    ),
+    re.compile(r"(?<=://)[^\s/@:]+:[^\s/@]+@"),
+    re.compile(
+        rf'(?<![A-Za-z0-9_]){_ASSIGNMENT_KEYS}["\']?\s*[:=]\s*"(?!\[REDACTED\])[^"\r\n]{{8,}}"',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9_]){_ASSIGNMENT_KEYS}[\"']?\s*[:=]\s*'(?!\[REDACTED\])[^'\r\n]{{8,}}'",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9_]){_ASSIGNMENT_KEYS}['\"]?\s*[:=]\s*(?!\[REDACTED\]|['\"])[^\s,;'\"<>)}}\]\u3000-\u9fff\uff00-\uffef]{{8,}}",
+        re.IGNORECASE,
     ),
 ]
 
 FORBIDDEN_RECORD_PATTERN = re.compile(
-    r"do not record|don't record|do not save to memory|never store this|secret do not save|"
-    r"禁止外发|不要外发|禁止记录|不要记录|别记录|别记|不要保存|不可记录|私密勿存|禁止写入记忆",
-    re.I,
+    r"do\s+not\s+record|don['’]t\s+record|do\s+not\s+remember|don['’]t\s+remember|"
+    r"do\s+not\s+save(?:\s+to\s+memory)?|don['’]t\s+save(?:\s+to\s+memory)?|"
+    r"never\s+store\s+this|never\s+remember|keep\s+this\s+private|secret\s+do\s+not\s+save|"
+    r"禁止外发|不要外发|禁止记录|不要记录|别记录|别记|不要保存|不可记录|私密勿存|"
+    r"禁止写入记忆|不要写进记忆|不要写入记忆|保密|不要存|别存进记忆|勿记",
+    re.IGNORECASE,
 )
 
 # Canonical English states + legacy Chinese states for seamless compatibility
@@ -97,15 +121,8 @@ def validate_proposal_text(title: str, body: str, quote: str = "", *, scope: str
         )
 
 
-def connect_db(data_dir: Path | None = None) -> sqlite3.Connection:
-    base = data_dir or app_data_dir()
-    base.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32":
-        try:
-            os.chmod(base, 0o700)
-        except OSError:
-            pass
-    db = sqlite3.connect(base / "workspace.sqlite3", timeout=20)
+def ensure_schema(db: sqlite3.Connection) -> sqlite3.Connection:
+    """Apply non-destructive schema creation and additive migrations."""
     db.row_factory = sqlite3.Row
     db.executescript(
         """
@@ -133,7 +150,20 @@ def connect_db(data_dir: Path | None = None) -> sqlite3.Connection:
             effective_from TEXT DEFAULT '',
             use_when TEXT DEFAULT '[]',
             created_at TEXT DEFAULT '',
-            vault_path TEXT DEFAULT ''
+            vault_path TEXT DEFAULT '',
+            dedup_key TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS capture_cursors(
+            source_path TEXT PRIMARY KEY,
+            client TEXT NOT NULL,
+            last_offset INTEGER NOT NULL DEFAULT 0,
+            last_mtime REAL NOT NULL DEFAULT 0,
+            last_scanned_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS capture_runs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            finished_at TEXT NOT NULL,
+            summary_json TEXT NOT NULL
         );
         """
     )
@@ -144,6 +174,7 @@ def connect_db(data_dir: Path | None = None) -> sqlite3.Connection:
         "effective_from": "TEXT DEFAULT ''",
         "use_when": "TEXT DEFAULT '[]'",
         "created_at": "TEXT DEFAULT ''",
+        "dedup_key": "TEXT NOT NULL DEFAULT ''",
     }
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -151,7 +182,152 @@ def connect_db(data_dir: Path | None = None) -> sqlite3.Connection:
         for col, col_def in migrations.items():
             if col not in existing:
                 db.execute(f"ALTER TABLE proposals ADD COLUMN {col} {col_def}")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_proposals_dedup_key ON proposals(dedup_key)")
     return db
+
+
+def connect_db_file(db_path: Path) -> sqlite3.Connection:
+    """Connect to a specific SQLite workspace file and ensure additive migrations."""
+    target = Path(db_path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
+    db = sqlite3.connect(target, timeout=20)
+    return ensure_schema(db)
+
+
+def connect_db(data_dir: Path | None = None) -> sqlite3.Connection:
+    base = data_dir or app_data_dir()
+    return connect_db_file(base / "workspace.sqlite3")
+
+
+def get_capture_cursor(db: sqlite3.Connection, source_path: str) -> dict | None:
+    row = db.execute(
+        "SELECT source_path, client, last_offset, last_mtime, last_scanned_at "
+        "FROM capture_cursors WHERE source_path=?",
+        (source_path,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_capture_cursor(
+    db: sqlite3.Connection,
+    source_path: str,
+    client: str,
+    last_offset: int,
+    last_mtime: float,
+    last_scanned_at: str | None = None,
+) -> None:
+    scanned = (last_scanned_at or "").strip() or datetime.now().astimezone().isoformat(
+        timespec="seconds"
+    )
+    with db:
+        db.execute(
+            """
+            INSERT INTO capture_cursors(source_path, client, last_offset, last_mtime, last_scanned_at)
+            VALUES (?,?,?,?,?)
+            ON CONFLICT(source_path) DO UPDATE SET
+                client=excluded.client,
+                last_offset=excluded.last_offset,
+                last_mtime=excluded.last_mtime,
+                last_scanned_at=excluded.last_scanned_at
+            """,
+            (source_path, client, max(0, int(last_offset)), float(last_mtime), scanned),
+        )
+
+
+def record_capture_run(
+    db: sqlite3.Connection,
+    finished_at: str,
+    summary: dict,
+    keep_latest: int = 50,
+) -> int:
+    payload = json.dumps(summary, ensure_ascii=False)
+    keep = max(1, int(keep_latest))
+    with db:
+        cur = db.execute(
+            "INSERT INTO capture_runs(finished_at, summary_json) VALUES (?,?)",
+            (finished_at, payload),
+        )
+        run_id = int(cur.lastrowid or 0)
+        db.execute(
+            """
+            DELETE FROM capture_runs
+            WHERE id NOT IN (
+                SELECT id FROM capture_runs ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (keep,),
+        )
+    return run_id
+
+
+def has_proposal_dedup_key(
+    db: sqlite3.Connection,
+    dedup_key: str,
+    vault_path: str | Path | None = None,
+) -> bool:
+    """Return True if dedup_key exists in proposals across pending, published, or ignored states."""
+    key = (dedup_key or "").strip()
+    if not key:
+        return False
+    if vault_path is not None and str(vault_path).strip():
+        vstr = str(Path(vault_path).expanduser().resolve())
+        row = db.execute(
+            "SELECT 1 FROM proposals WHERE dedup_key=? AND vault_path IN (?, '') LIMIT 1",
+            (key, vstr),
+        ).fetchone()
+    else:
+        row = db.execute(
+            "SELECT 1 FROM proposals WHERE dedup_key=? LIMIT 1",
+            (key,),
+        ).fetchone()
+    return row is not None
+
+
+def get_capture_status(db: sqlite3.Connection, vault_path: str | Path | None = None) -> dict:
+    """Return latest auto-capture run summary, tracked session count, and auto-created pending count."""
+    last_run_at: str | None = None
+    last_summary: dict | None = None
+    row = db.execute(
+        "SELECT finished_at, summary_json FROM capture_runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if row:
+        last_run_at = str(row["finished_at"])
+        try:
+            parsed = json.loads(row["summary_json"])
+            if isinstance(parsed, dict):
+                last_summary = parsed
+        except (TypeError, ValueError):
+            last_summary = None
+
+    tracked_row = db.execute("SELECT COUNT(*) FROM capture_cursors").fetchone()
+    tracked_sessions = int(tracked_row[0]) if tracked_row else 0
+
+    placeholders = ",".join("?" for _ in CLOSED_STATES)
+    if vault_path is not None and str(vault_path).strip():
+        vstr = str(Path(vault_path).expanduser().resolve())
+        pending_row = db.execute(
+            f"SELECT COUNT(*) FROM proposals WHERE state NOT IN ({placeholders}) "
+            "AND vault_path IN (?, '') AND (client LIKE 'Auto-Capture%' OR client LIKE '自动发现%')",
+            (*CLOSED_STATES, vstr),
+        ).fetchone()
+    else:
+        pending_row = db.execute(
+            f"SELECT COUNT(*) FROM proposals WHERE state NOT IN ({placeholders}) "
+            "AND (client LIKE 'Auto-Capture%' OR client LIKE '自动发现%')",
+            (*CLOSED_STATES,),
+        ).fetchone()
+    auto_created_pending = int(pending_row[0]) if pending_row else 0
+    return {
+        "last_run_at": last_run_at,
+        "last_summary": last_summary,
+        "tracked_sessions": tracked_sessions,
+        "auto_created_pending": auto_created_pending,
+    }
 
 
 def _git_root(vault: Path) -> Path:
@@ -427,6 +603,9 @@ def create_proposal(
     quote: str = "",
     use_when: list[str] | str | None = None,
     client: str = "",
+    path: str = "",
+    offset: int = 0,
+    dedup_key: str = "",
 ) -> dict:
     """Create a pending proposal in workspace.sqlite3."""
     clean_title = (title or "").strip()
@@ -457,6 +636,10 @@ def create_proposal(
     pid = "prop-" + uuid.uuid4().hex[:12]
     clean_client = (client or "Agent").strip() or "Agent"
 
+    clean_path = str(path or "").strip()
+    clean_offset = max(0, int(offset or 0))
+    clean_dedup = str(dedup_key or "").strip()
+
     validate_proposal_text(clean_title, clean_body, clean_quote, scope="\n".join((scope, norm_scope, project_label)),
                            use_when=triggers, client=clean_client)
     with db:
@@ -464,15 +647,15 @@ def create_proposal(
             """
             INSERT INTO proposals(
                 id, project, path, client, offset, quote, body, date, state,
-                opinion, reviewer, target, base, title, scope, kind, effective_from, use_when, created_at, vault_path
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                opinion, reviewer, target, base, title, scope, kind, effective_from, use_when, created_at, vault_path, dedup_key
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 pid,
                 project_label,
-                "",
+                clean_path,
                 clean_client,
-                0,
+                clean_offset,
                 clean_quote,
                 clean_body,
                 eff_date,
@@ -488,6 +671,7 @@ def create_proposal(
                 json.dumps(triggers, ensure_ascii=False),
                 now_iso,
                 str(reader.vault),
+                clean_dedup,
             ),
         )
     return {
@@ -929,9 +1113,9 @@ def update_project_meta(
     vault_path: str | Path | None,
     project_id: str,
     aliases: list[str] | str,
-    paths: list[str] | str,
+    paths: list[str] | str | None = None,
 ) -> dict:
-    """Update a project's START.md aliases and local paths and commit to Git."""
+    """Update a project's START.md aliases (and optionally local paths) and commit to Git."""
     vault = resolve_vault(vault_path, read_fallback=False)
     reader = VaultReader(vault)
     validate_project_id(project_id)
@@ -941,14 +1125,17 @@ def update_project_meta(
 
     raw_meta, body = parse_frontmatter(info.start_path.read_text(encoding="utf-8"))
     clean_aliases = _parse_use_when(aliases)
-    if isinstance(paths, str):
-        clean_paths = [p.strip() for p in paths.splitlines() if p.strip()]
+    if paths is None:
+        dedup_paths = list(info.paths)
     else:
-        clean_paths = [str(p).strip() for p in paths if str(p).strip()]
-    dedup_paths = []
-    for p in clean_paths:
-        if p not in dedup_paths:
-            dedup_paths.append(p)
+        if isinstance(paths, str):
+            clean_paths = [p.strip() for p in paths.splitlines() if p.strip()]
+        else:
+            clean_paths = [str(p).strip() for p in paths if str(p).strip()]
+        dedup_paths = []
+        for p in clean_paths:
+            if p not in dedup_paths:
+                dedup_paths.append(p)
 
     meta = {
         "project_id": info.project_id,

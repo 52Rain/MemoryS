@@ -221,16 +221,88 @@ def _parse_date(value) -> date | None:
         return None
 
 
+_EN_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "am",
+        "to", "of", "in", "on", "at", "for", "with", "by", "from", "as",
+        "into", "about", "this", "that", "these", "those", "it", "its",
+        "and", "or", "not", "no", "but", "if", "then", "so", "do", "does",
+        "did", "can", "could", "will", "would", "should", "may", "might",
+        "have", "has", "had", "how", "what", "why", "when", "where", "who",
+        "which", "my", "our", "your", "me", "we", "you", "they", "them",
+        "please", "help",
+    }
+)
+
+_ZH_STOPWORDS = frozenset(
+    {
+        "什么", "怎么", "如何", "哪些", "是否", "一下", "帮我", "请问", "可以",
+        "这个", "那个", "一个", "不是", "没有", "就是", "还是", "或者", "以及",
+        "因为", "所以", "但是", "如果", "那么", "关于", "我的", "你的",
+        "今天", "昨天", "明天", "现在", "目前", "最近", "近期", "周末", "一周",
+        "几天", "小时", "分钟", "看看", "出来",
+        "是什", "么样", "么定", "定的", "的是", "是的", "吗", "呢",
+    }
+)
+
+_STOPWORDS = _EN_STOPWORDS | _ZH_STOPWORDS
+
+
+def _contains_term(text_cf: str, term_cf: str) -> bool:
+    """Match term in casefolded text with strict ASCII word boundaries for ASCII terms."""
+    if not text_cf or not term_cf:
+        return False
+    if term_cf.isascii():
+        return (
+            re.search(rf"(?<![a-z0-9_]){re.escape(term_cf)}(?![a-z0-9_])", text_cf)
+            is not None
+        )
+    prefix = (
+        r"(?<![a-z0-9_])"
+        if term_cf[0].isascii() and (term_cf[0].isalnum() or term_cf[0] == "_")
+        else ""
+    )
+    suffix = (
+        r"(?![a-z0-9_])"
+        if term_cf[-1].isascii() and (term_cf[-1].isalnum() or term_cf[-1] == "_")
+        else ""
+    )
+    if prefix or suffix:
+        return re.search(rf"{prefix}{re.escape(term_cf)}{suffix}", text_cf) is not None
+    return term_cf in text_cf
+
+
 def _tokenize(query: str) -> set[str]:
     cleaned = (query or "").strip().casefold()
     if not cleaned:
         return set()
-    terms = set(re.findall(r"[a-z0-9][a-z0-9_-]*|[\u3400-\u9fff]+", cleaned))
-    for term in tuple(terms):
-        if len(term) > 2 and "\u3400" <= term[0] <= "\u9fff":
-            terms.update(term[i : i + 2] for i in range(len(term) - 1))
-        elif len(term) > 1 and term.isascii() and ("-" in term or "_" in term):
-            terms.update(part for part in re.split(r"[-_]+", term) if len(part) >= 2)
+    raw_terms = re.findall(r"[a-z0-9][a-z0-9_-]*|[\u3400-\u9fff]+", cleaned)
+    terms: set[str] = set()
+    for term in raw_terms:
+        if term.isascii():
+            if len(term) < 2 or term in _EN_STOPWORDS or (term.isdigit() and len(term) <= 3):
+                continue
+            terms.add(term)
+            if "-" in term or "_" in term:
+                for part in re.split(r"[-_]+", term):
+                    if (
+                        len(part) >= 2
+                        and part not in _EN_STOPWORDS
+                        and not (part.isdigit() and len(part) <= 3)
+                    ):
+                        terms.add(part)
+        else:
+            if len(term) < 2:
+                continue
+            if len(term) <= 12 and term not in _ZH_STOPWORDS:
+                terms.add(term)
+            if len(term) > 2:
+                for i in range(len(term) - 1):
+                    bg = term[i : i + 2]
+                    if bg not in _ZH_STOPWORDS:
+                        terms.add(bg)
+            elif term not in _ZH_STOPWORDS:
+                terms.add(term)
     return terms
 
 
@@ -302,6 +374,14 @@ class Card:
     @property
     def summary(self) -> str:
         return str(self.meta.get("summary") or self.card_id)
+
+    @property
+    def title(self) -> str:
+        return str(self.meta.get("title") or "")
+
+    @property
+    def tags(self) -> list[str]:
+        return _as_str_list(self.meta.get("tags"))
 
     @property
     def effective_from(self) -> str:
@@ -502,31 +582,105 @@ class VaultReader:
                     break
         return matched
 
-    def match_projects_in_text(self, text: str) -> list[ProjectInfo]:
+    def infer_projects_from_cwd(self, cwd: str) -> list[ProjectInfo]:
+        """Zero-config workspace inference from cwd basename, git repo root basename, and optional START.md paths."""
+        if not cwd:
+            return []
+        try:
+            resolved_cwd = Path(cwd).expanduser().resolve()
+        except OSError:
+            return []
+
+        dir_names: list[str] = []
+        if resolved_cwd.name:
+            dir_names.append(resolved_cwd.name)
+
+        # Walk up to locate nearest .git (directory or worktree file) using stdlib only.
+        for candidate in (resolved_cwd, *resolved_cwd.parents):
+            try:
+                if (candidate / ".git").exists():
+                    if candidate.name and candidate.name not in dir_names:
+                        dir_names.append(candidate.name)
+                    break
+            except OSError:
+                break
+
+        norm_dir_names = {_norm_token(name) for name in dir_names if _norm_token(name)}
+        matched: list[ProjectInfo] = []
+        seen_ids: set[str] = set()
+
+        # 1. Direct match of cwd basename or git repo root basename against title/project_id/aliases.
+        if norm_dir_names:
+            for info in self.projects.values():
+                if any(_norm_token(name) in norm_dir_names for name in info.all_names()):
+                    matched.append(info)
+                    seen_ids.add(info.project_id)
+
+        # 2. Read-compatible optional hint from START.md `paths` (never a hard gate or dump trigger).
+        for info in self.match_projects_by_cwd(cwd):
+            if info.project_id not in seen_ids:
+                matched.append(info)
+                seen_ids.add(info.project_id)
+
+        return matched
+
+    @staticmethod
+    def _name_pattern(raw_name: str) -> re.Pattern[str] | None:
+        cleaned = raw_name.strip()
+        if not cleaned:
+            return None
+        if cleaned.isascii():
+            parts = [p for p in re.split(r"[\s_-]+", cleaned) if p]
+            if not parts:
+                return None
+            if len(parts) > 1:
+                sep_pat = r"[\s_-]*"
+                joined = sep_pat.join(re.escape(p) for p in parts)
+                body = rf"(?:{re.escape(cleaned)}|{joined})"
+            else:
+                body = re.escape(cleaned)
+            return re.compile(rf"(?<![A-Za-z0-9_]){body}(?![A-Za-z0-9_])", re.IGNORECASE)
+        prefix = (
+            r"(?<![A-Za-z0-9_])"
+            if cleaned[0].isascii() and (cleaned[0].isalnum() or cleaned[0] == "_")
+            else ""
+        )
+        suffix = (
+            r"(?![A-Za-z0-9_])"
+            if cleaned[-1].isascii() and (cleaned[-1].isalnum() or cleaned[-1] == "_")
+            else ""
+        )
+        return re.compile(rf"{prefix}{re.escape(cleaned)}{suffix}", re.IGNORECASE)
+
+    def find_project_matches_in_text(self, text: str) -> list[tuple[ProjectInfo, list[str]]]:
+        """Return matched projects and their matched names/aliases with strict ASCII word boundaries."""
         if not text:
             return []
         norm_text = _norm_token(text)
-        lowered_text = text.casefold()
-        matched: list[ProjectInfo] = []
+        results: list[tuple[ProjectInfo, list[str]]] = []
         for info in self.projects.values():
-            hit = False
+            matched_names: list[str] = []
             for name in info.all_names():
-                n = _norm_token(name)
+                raw = name.strip()
+                n = _norm_token(raw)
                 if not n:
                     continue
-                if n in norm_text:
-                    if len(n) <= 4 and n.isascii():
-                        pattern = rf"(?<![a-z0-9]){re.escape(name.strip().casefold())}(?![a-z0-9])"
-                        alt_pattern = rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])"
-                        if re.search(pattern, lowered_text) or re.search(alt_pattern, lowered_text):
-                            hit = True
-                            break
-                    else:
-                        hit = True
-                        break
-            if hit:
-                matched.append(info)
-        return matched
+                if raw.isascii():
+                    pat = self._name_pattern(raw)
+                    if pat and pat.search(text):
+                        matched_names.append(raw)
+                else:
+                    pat = self._name_pattern(raw)
+                    if (pat and pat.search(text)) or (
+                        not (raw[0].isascii() or raw[-1].isascii()) and n in norm_text
+                    ):
+                        matched_names.append(raw)
+            if matched_names:
+                results.append((info, matched_names))
+        return results
+
+    def match_projects_in_text(self, text: str) -> list[ProjectInfo]:
+        return [info for info, _ in self.find_project_matches_in_text(text)]
 
     def scope_label(self, scope: str) -> str:
         if scope in SCOPE_LABELS:
@@ -577,24 +731,105 @@ class VaultReader:
             return 1000
         if card.card_id.casefold() == q:
             return 1000
-        terms = _tokenize(q)
+
+        title_cf = card.title.casefold()
         summary_cf = card.summary.casefold()
-        body_cf = card.body.casefold()
+        has_distinct_title = bool(title_cf and title_cf != summary_cf)
         use_when_cf = " ".join(card.use_when).casefold()
+        tags_cf = " ".join(card.tags).casefold()
+        body_cf = card.body.casefold()
+        body_preview_cf = body_cf[:400]
+
         score = 0
-        if q in summary_cf:
-            score += 60
-        if q in use_when_cf:
-            score += 50
-        if q in body_cf:
-            score += 30
+        if len(q) >= 2 and q not in _STOPWORDS:
+            if has_distinct_title and _contains_term(title_cf, q):
+                score += 60
+            if _contains_term(summary_cf, q):
+                score += 60
+            if _contains_term(use_when_cf, q):
+                score += 50
+            if tags_cf and _contains_term(tags_cf, q):
+                score += 40
+            if _contains_term(body_cf, q):
+                score += 30
+
+        # Direct reverse match: card's declared use_when triggers or tags appearing in the prompt.
+        seen_triggers: set[str] = set()
+        for uw in card.use_when:
+            uw_cf = uw.strip().casefold()
+            if len(uw_cf) < 2 or uw_cf in _STOPWORDS or uw_cf == q or uw_cf in seen_triggers:
+                continue
+            seen_triggers.add(uw_cf)
+            if _contains_term(q, uw_cf):
+                score += 40
+            elif " " in uw_cf:
+                for sub in uw_cf.split():
+                    if len(sub) < 2 or sub in _STOPWORDS or sub in seen_triggers:
+                        continue
+                    if sub.isascii() and len(sub) < 3:
+                        continue
+                    if _contains_term(q, sub):
+                        seen_triggers.add(sub)
+                        score += 24
+
+        for tag in card.tags:
+            tag_cf = tag.strip().casefold()
+            if len(tag_cf) < 2 or tag_cf in _STOPWORDS or tag_cf == q or tag_cf in seen_triggers:
+                continue
+            if _contains_term(q, tag_cf):
+                seen_triggers.add(tag_cf)
+                score += 25
+
+        terms = _tokenize(q)
+        compound_parts: dict[str, set[str]] = {}
         for term in terms:
-            if term in summary_cf:
+            if term.isascii() and ("-" in term or "_" in term):
+                compound_parts[term] = {
+                    part for part in re.split(r"[-_]+", term) if len(part) >= 2
+                }
+
+        # Score longer/compound tokens before their sub-parts so a field isn't double-counted.
+        ordered_terms = sorted(terms, key=lambda t: (("-" in t or "_" in t), len(t)), reverse=True)
+        suppressed_by_field: dict[str, set[str]] = {
+            "title": set(),
+            "summary": set(),
+            "use_when": set(),
+            "tags": set(),
+            "body": set(),
+        }
+
+        for term in ordered_terms:
+            is_specific_ascii = term.isascii() and (
+                len(term) >= 6 or any(ch.isdigit() for ch in term) or "-" in term or "_" in term
+            )
+            parts = compound_parts.get(term)
+
+            if has_distinct_title and term not in suppressed_by_field["title"] and _contains_term(title_cf, term):
+                score += 14
+                if parts:
+                    suppressed_by_field["title"].update(parts)
+            if term not in suppressed_by_field["summary"] and _contains_term(summary_cf, term):
                 score += 12
-            if term in use_when_cf:
+                if parts:
+                    suppressed_by_field["summary"].update(parts)
+            if term not in suppressed_by_field["use_when"] and _contains_term(use_when_cf, term):
                 score += 10
-            if term in body_cf:
-                score += 4
+                if parts:
+                    suppressed_by_field["use_when"].update(parts)
+            if tags_cf and term not in suppressed_by_field["tags"] and _contains_term(tags_cf, term):
+                score += 10
+                if parts:
+                    suppressed_by_field["tags"].update(parts)
+            if term not in suppressed_by_field["body"]:
+                if _contains_term(body_preview_cf, term):
+                    score += 10 if is_specific_ascii else 5
+                    if parts:
+                        suppressed_by_field["body"].update(parts)
+                elif _contains_term(body_cf, term):
+                    score += 8 if is_specific_ascii else 3
+                    if parts:
+                        suppressed_by_field["body"].update(parts)
+
         return score
 
     def search(

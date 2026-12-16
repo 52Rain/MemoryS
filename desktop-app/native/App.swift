@@ -48,6 +48,7 @@ final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRep
     var window: NSWindow!
     var view: WKWebView!
     let queue = DispatchQueue(label: "dev.memorys.desktop.worker", qos: .userInitiated)
+    let captureQueue = DispatchQueue(label: "dev.memorys.desktop.capture", qos: .utility)
     var trusted: URL { Bundle.main.resourceURL!.appendingPathComponent("ui/index.html").standardizedFileURL }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -146,7 +147,7 @@ final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRep
         }
         let args = obj["args"] as? [String:Any] ?? [:]
         let actions = [
-            "snapshot", "setVaultPath", "test", "saveConfig", "createProposal",
+            "snapshot", "setVaultPath", "test", "saveConfig", "capture", "createProposal",
             "editProposal", "reviewProposal", "ignoreProposal", "publish",
             "archiveCard", "saveProjectMeta", "pickDirectory", "openExternal"
         ]
@@ -193,7 +194,8 @@ final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRep
         }
 
         let input = args
-        queue.async {
+        let targetQueue = (action == "capture") ? captureQueue : queue
+        targetQueue.async {
             do {
                 var work = input
                 let entered = work.removeValue(forKey: "key") as? String ?? ""
@@ -211,6 +213,14 @@ final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRep
                 case "reviewProposal":
                     let c = try self.run("config", [:]) as! [String:Any]
                     out = try self.run(action, work, Keys.read(Keys.account(c)))
+                case "capture":
+                    let l1Only = (work["l1_only"] as? Bool) == true
+                    if l1Only {
+                        out = try self.run(action, work, "")
+                    } else {
+                        let c = try self.run("config", [:]) as! [String:Any]
+                        out = try self.run(action, work, Keys.read(Keys.account(c)))
+                    }
                 case "snapshot":
                     var snap = try self.run(action, work) as! [String:Any]
                     if let c = snap["config"] as? [String:Any] {

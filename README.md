@@ -14,10 +14,11 @@ Most AI agent memory tools optimize for *automatic* capture. Over time, agents s
 MemoryS takes a different stance: **agents propose, humans publish.**
 
 ```text
-  Claude Code / Codex / Cursor / Any MCP Client
+  Claude Code / Codex / Antigravity / Cursor / Any MCP Client
         │                                 ▲
-        │ memory_propose (draft only)     │ <50ms recall hook & read-only MCP
-        ▼                                 │ (memory_search / read / trace)
+        │ memory_propose + auto-capture   │ <50ms zero-config recall hook &
+        │ (draft only, pre-LLM redacted)  │ read-only MCP (search/read/trace)
+        ▼                                 │
   ┌─────────────────────┐        ┌──────────────────────────┐
   │ SQLite Review Queue │        │  Obsidian Vault + Git    │
   │ (secret & policy    │───────▶│  (Single Source of Truth)│
@@ -34,8 +35,9 @@ MemoryS takes a different stance: **agents propose, humans publish.**
 | **Human publish gate** | MCP tools read published cards and queue drafts for human review and Git-backed publication | Writes automatically | Writes automatically |
 | **Temporal rules (`as_of`)** | Native `effective_from` / `effective_until` & `supersedes` chains | Rarely supported | Limited |
 | **Quote provenance (`trace`)** | Every rule can link back to verbatim quotes in `SOURCES.md` | Opaque summaries | Chunk snippets |
-| **Zero-dependency local recall** | Pure Python stdlib, `<50ms` `UserPromptSubmit` hook, no Docker / vector DB | Often requires LLM calls | Cloud or local DB |
-| **Cross-client shared brain** | One Git/Obsidian vault shared across Claude Code, Codex, Cursor, etc. | Usually single-client | SDK-coupled |
+| **Zero-dependency local recall** | Pure Python stdlib, `<50ms` zero-config universal recall (`UserPromptSubmit` / Antigravity `PreInvocation`), no Docker / vector DB | Often requires LLM calls | Cloud or local DB |
+| **Cross-client shared brain** | One Git/Obsidian vault shared across Claude Code, Codex, Antigravity, Cursor, etc. | Usually single-client | SDK-coupled |
+| **Optional Auto-Capture** | Incremental Codex / Claude Code / Antigravity session scanner with pre-LLM secret & opt-out redaction and negative-feedback dedup (`mem capture` or UI) | Unfiltered auto-write | Unfiltered auto-write |
 | **Review Console** | Native macOS app (Swift + WKWebView + Keychain) + cross-platform local Web UI | CLI / web only | Cloud dashboard |
 
 ## Console Preview
@@ -86,16 +88,17 @@ mem search --project acme-billing --as-of 2026-07-01
 mem trace d-acme-billing-grace-v2
 ```
 
-### 3. Connect Your AI Agents (Claude Code / Codex / Cursor)
+### 3. Connect Your AI Agents (Claude Code / Codex / Antigravity / Cursor)
 
 Preview the exact MCP & Hook configuration first, or add `--apply` to write with `.bak` backups:
 
 ```bash
-mem connect claude            # preview config snippets
-mem connect claude --apply    # write ~/.claude.json & ~/.claude/settings.json
+mem connect claude               # preview config snippets
+mem connect claude --apply       # write ~/.claude.json & ~/.claude/settings.json
 
-mem connect codex --apply     # write ~/.codex/config.toml & ~/.codex/hooks.json
-mem connect cursor --apply    # write ~/.cursor/mcp.json
+mem connect codex --apply        # write ~/.codex/config.toml & ~/.codex/hooks.json
+mem connect antigravity --apply  # write ~/.gemini/config/mcp_config.json & hooks.json
+mem connect cursor --apply       # write ~/.cursor/mcp.json
 ```
 
 ### 4. Launch the Review & Library Console
@@ -141,12 +144,23 @@ open build.noindex/MemoryS.app
 
 Existing Chinese vaults can keep `项目索引.md` and `来源记录.md`. Legacy proposal states such as `待确认`, `已发布`, `已忽略` and `受限` are recognized.
 
-### Dual-Layer Local Recall (`recall_hook.py`)
+### Zero-Config Local Recall (`recall_hook.py`)
 
-On every prompt (`UserPromptSubmit`), MemoryS runs purely locally in `<50ms`:
+On every prompt (`UserPromptSubmit` for Claude Code / Codex, or turn-start `PreInvocation` for Antigravity with cross-turn dedup), MemoryS runs purely locally in `<50ms` with **no manual folder registration required**:
 1. **Layer 1 — Personal Preferences**: Active cards under `shared/preferences` (budget-capped).
-2. **Layer 2a — Dual-Path Project Matching**: Matches projects by current working directory (`cwd` against `paths`) **or** by mentioning the project title/alias in the prompt text — even from an unrelated directory.
-3. **Layer 2b — Relevant Shared Methods & Domain Knowledge**: Keyword-scored active cards under `shared/methods` and `shared/domain`.
+2. **Layer 2 — Universal Relevance Recall**: Scores **all** active cards (`shared/*` and `project/*`) against the prompt with strict ASCII word boundaries, applying a gentle ranking boost from the current folder / Git repo root name or explicit project mentions — without blindly dumping irrelevant project cards.
+
+### Auto-Capture Pending Review (`auto_capture.py` & `mem capture`)
+
+Optionally scan idle local Codex, Claude Code, and Antigravity JSONL session logs into the pending review queue without ever bypassing the human publish gate:
+- **Pre-LLM Safety Gate**: Drops exchange windows containing `"do not record"` / opt-out directives and redacts API keys, tokens, passwords, URL credentials, and PEM private keys (before truncation) prior to any model call.
+- **Two-Stage Precision**: Deterministic L1 signal filter (0 tokens) skips casual Q&A and active sessions; L2 distillation sends only slimmed dialogues + active card summaries to your configured OpenAI-compatible model (or local Ollama), enforces grounded verbatim quotes and confidence thresholds, and deduplicates against active cards and previously ignored proposals.
+- Run from the console (`Scan Recent Chats` / `Dry-Run Preview` with `24h` / `7d` / `30d` lookback, plus optional background scan on open) or via CLI:
+
+```bash
+mem capture --since 7d --dry-run --l1-only   # 0-token local signal preview
+MEMORYS_API_KEY=... mem capture --since 7d --dry-run
+```
 
 ### MCP Tools (`mcp_server.py`)
 
@@ -157,9 +171,9 @@ On every prompt (`UserPromptSubmit`), MemoryS runs purely locally in `<50ms`:
 
 **MCP tool-layer read-only isolation** applies to published vault content. These tools queue proposed changes in SQLite. Programs with filesystem access under your OS account retain their existing permissions.
 
-### Optional AI Conflict Check
+### Optional AI Assistant Model
 
-In the Review Console, you can optionally configure any OpenAI Chat Completions compatible endpoint to check a pending proposal against active cards in the same scope. The selected endpoint receives the draft and active cards from the same scope. You can publish independently of its opinion.
+In Connections & Settings, you can optionally configure any OpenAI Chat Completions compatible endpoint (including local Ollama over `http://localhost`). It powers **Auto-Capture session distillation** and **AI Conflict Check** in Review. Leaving it unset never affects local recall or manual publishing.
 
 ---
 

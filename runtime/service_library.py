@@ -174,11 +174,75 @@ def _has_recall_hook(path: Path) -> bool:
         data = json.loads(raw)
     except json.JSONDecodeError:
         return False
-    entries = data.get("hooks", {}).get("UserPromptSubmit", [])
+    if not isinstance(data, dict):
+        return False
+    hooks_obj = data.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return False
+    entries = hooks_obj.get("UserPromptSubmit")
+    if not isinstance(entries, list):
+        return False
     for group in entries:
-        for h in group.get("hooks", []):
+        if not isinstance(group, dict):
+            continue
+        sub = group.get("hooks")
+        if not isinstance(sub, list):
+            continue
+        for h in sub:
+            if not isinstance(h, dict):
+                continue
             cmd = str(h.get("command", ""))
             if is_memorys_hook(cmd):
+                return True
+    return False
+
+
+def _has_antigravity_recall_hook(path: Path) -> bool:
+    raw = _read_text(path)
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    hooks_obj = data.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return False
+
+    def _entry_has_recall(entries) -> bool:
+        if not isinstance(entries, list):
+            return False
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            if item.get("enabled") is False:
+                continue
+            cmd = str(item.get("command", ""))
+            if cmd and is_memorys_hook(cmd):
+                return True
+            nested = item.get("hooks")
+            if isinstance(nested, list):
+                for sub in nested:
+                    if not isinstance(sub, dict) or sub.get("enabled") is False:
+                        continue
+                    sub_cmd = str(sub.get("command", ""))
+                    if sub_cmd and is_memorys_hook(sub_cmd):
+                        return True
+        return False
+
+    recall_events = ("PreInvocation", "SessionStart", "UserPromptSubmit")
+    for event_name in recall_events:
+        if _entry_has_recall(hooks_obj.get(event_name)):
+            return True
+    for hook_def in hooks_obj.values():
+        if not isinstance(hook_def, dict):
+            continue
+        if hook_def.get("enabled") is False:
+            continue
+        for event_name in recall_events:
+            if _entry_has_recall(hook_def.get(event_name)):
                 return True
     return False
 
@@ -188,13 +252,39 @@ def _json_has_mcp(path: Path) -> bool:
     if not raw:
         return False
     try:
-        return "memorys" in (json.loads(raw).get("mcpServers") or {})
+        data = json.loads(raw)
     except json.JSONDecodeError:
         return False
+    if not isinstance(data, dict):
+        return False
+    servers = data.get("mcpServers")
+    return isinstance(servers, dict) and "memorys" in servers
+
+
+def load_capture_status(workspace_db: Path | None, vault_path: Path | None = None) -> dict:
+    empty = {
+        "last_run_at": None,
+        "last_summary": None,
+        "tracked_sessions": 0,
+        "auto_created_pending": 0,
+    }
+    if workspace_db is None:
+        return empty
+    try:
+        if __package__:
+            from . import auto_capture
+        else:
+            import auto_capture
+        status = auto_capture.get_capture_status(Path(workspace_db), vault_path=vault_path)
+        if isinstance(status, dict):
+            return {**empty, **status}
+    except Exception:
+        return empty
+    return empty
 
 
 def client_integration_status(home: Path | None = None) -> dict:
-    """Read-only inspection of Claude Code, Codex, and Cursor MCP/Hook status."""
+    """Read-only inspection of Claude Code, Codex, Antigravity, and Cursor MCP/Hook status."""
     h = home or Path.home()
     codex_dir = h / ".codex"
     if h == Path.home() and os.environ.get("CODEX_HOME"):
@@ -204,11 +294,16 @@ def client_integration_status(home: Path | None = None) -> dict:
     claude_mcp = _json_has_mcp(h / ".claude.json")
     codex_mcp = bool(re.search(r"^\[mcp_servers\.memorys\]", codex_toml, re.M))
     cursor_mcp = _json_has_mcp(h / ".cursor" / "mcp.json")
+    antigravity_mcp = _json_has_mcp(h / ".gemini" / "config" / "mcp_config.json") or _json_has_mcp(
+        h / ".gemini" / "antigravity" / "mcp_config.json"
+    )
     codex_hook = _has_recall_hook(codex_dir / "hooks.json")
     claude_hook = _has_recall_hook(h / ".claude" / "settings.json")
+    antigravity_hook = _has_antigravity_recall_hook(h / ".gemini" / "config" / "hooks.json")
 
     return {
         "claude": {"mcp": claude_mcp, "hook": claude_hook},
         "codex": {"mcp": codex_mcp, "hook": codex_hook},
+        "antigravity": {"mcp": antigravity_mcp, "hook": antigravity_hook},
         "cursor": {"mcp": cursor_mcp, "hook": False},
     }

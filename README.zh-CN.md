@@ -14,10 +14,11 @@
 MemoryS 选择一条更克制的路线：**Agent 只能提案，人类确认发布。**
 
 ```text
-  Claude Code / Codex / Cursor / 任意 MCP 客户端
+  Claude Code / Codex / Antigravity / Cursor / 任意 MCP 客户端
         │                                 ▲
-        │ memory_propose（仅写待审草稿）    │ <50ms 本地 Hook & 只读 MCP
-        ▼                                 │ (memory_search / read / trace)
+        │ memory_propose + 自动发现待审     │ <50ms 零配置召回 Hook &
+        │（仅写待审草稿，外发前本地脱敏）    │ 只读 MCP (search / read / trace)
+        ▼                                 │
   ┌─────────────────────┐        ┌──────────────────────────┐
   │ SQLite 待审队列      │        │  Obsidian Vault + Git    │
   │（内置密钥与禁记拦截） │───────▶│  （唯一正式真相源）       │
@@ -34,8 +35,9 @@ MemoryS 选择一条更克制的路线：**Agent 只能提案，人类确认发�
 | 人工发布 | MCP 工具读取正式卡片、提交草稿。用户审阅后发布，Git 记录变更 | 自动写入 | 自动写入 |
 | 按日期查询 | 支持生效日、截止日和卡片替代链 | 较少支持 | 支持有限 |
 | 原话溯源 | 每条规则都可以关联到 `SOURCES.md` 中的原话 | 通常仅保留摘要 | 返回文本片段 |
-| 本地召回 | Hook 仅使用 Python 标准库 | 常需调用模型 | 依赖云端或本地数据库 |
-| 跨客户端使用 | Claude Code、Codex、Cursor 等可共用一个 Vault | 通常限于单个客户端 | 取决于 SDK |
+| 零配置本地召回 | 纯 Python 标准库，`<50ms` 全卡按相关性召回（支持 `UserPromptSubmit` 与 Antigravity `PreInvocation`），无需登记目录 | 常需调用模型 | 依赖云端或本地数据库 |
+| 跨客户端共享 | Claude Code、Codex、Antigravity、Cursor 等共用一个 Vault | 通常限于单个客户端 | 取决于 SDK |
+| 可选自动发现待审 | 增量扫描 Codex / Claude Code / Antigravity 会话日志，外发前本地脱敏与禁记拦截，已忽略草稿不再复提 | 直接自动落库 | 直接自动落库 |
 | 审阅控制台 | macOS 原生应用和跨平台本地 Web 界面 | CLI 或 Web | 云端管理界面 |
 
 ## 控制台预览
@@ -89,11 +91,12 @@ mem trace d-acme-billing-grace-v2
 先预览配置，确认无误后加 `--apply` 自动写入（写入前自动生成 `.bak` 备份）：
 
 ```bash
-mem connect claude            # 预览配置片段
-mem connect claude --apply    # 写入 ~/.claude.json 与 ~/.claude/settings.json
+mem connect claude               # 预览配置片段
+mem connect claude --apply       # 写入 ~/.claude.json 与 ~/.claude/settings.json
 
-mem connect codex --apply     # 写入 ~/.codex/config.toml 与 ~/.codex/hooks.json
-mem connect cursor --apply    # 写入 ~/.cursor/mcp.json
+mem connect codex --apply        # 写入 ~/.codex/config.toml 与 ~/.codex/hooks.json
+mem connect antigravity --apply  # 写入 ~/.gemini/config/mcp_config.json 与 hooks.json
+mem connect cursor --apply       # 写入 ~/.cursor/mcp.json
 ```
 
 ### 4. 打开审阅与记忆库控制台
@@ -139,9 +142,23 @@ open build.noindex/MemoryS.app
 
 已有中文 Vault 可继续使用 `项目索引.md` 和 `来源记录.md`。系统也识别历史草稿状态，包括「待确认」「已发布」「已忽略」和「受限」。
 
-### 本地召回
+### 零配置本地召回（`recall_hook.py`）
 
-每次提交提示词时，`UserPromptSubmit` Hook 在本地读取 Vault。它先按字数预算加载 `shared/preferences` 中的现行偏好，再用当前工作目录、提示词中的项目名或别名匹配项目。对于 `shared/methods` 和 `shared/domain` 中的卡片，Hook 按关键词相关程度选取。
+每次发问前，Hook（Claude Code / Codex 的 `UserPromptSubmit`，以及 Antigravity 带跨轮去重的 `PreInvocation`）在 `<50ms` 内纯本地读取 Vault，**无需预先登记本地目录**：
+1. **常驻个人偏好**：按字数预算加载 `shared/preferences` 现行卡片。
+2. **全量卡片相关性检索**：统一对所有 `shared/*` 与 `project/*` 现行卡片评分并应用严格英文词边界校验，利用当前目录名 / Git 仓库名与显式项目点名做轻度排序加权，避免无关提问倾倒大段项目噪音。
+
+### 自动发现待审（`auto_capture.py` 与 `mem capture`）
+
+可选地增量扫描本机已静置的 Codex、Claude Code 与 Antigravity 对话日志，把真正拍板的长期规则提炼进 SQLite 待审队列，依然严格经由人工确认后再发布：
+- **外发前强制脱敏与禁记拦截**：截断前先在本地整窗丢弃含“不要记录 / 禁止外发 / 保密”的片段，并脱敏 API Key、Token、密码、URL 凭据与 PEM 私钥块。
+- **两阶段降噪与负样本去重**：先用 0 token 的 L1 确定性规则初筛跳过闲聊与活跃会话，再由已配模型（支持本机 Ollama）对照现行卡摘要提取高置信度且带真实原话引用的候选；已被点过「忽略」的草稿后续不会反复弹出。
+- 可直接在控制台点击「扫描近期对话 / 试跑预览」（支持 `近 24 小时 / 近 7 天 / 近 30 天` 及可选的打开应用自动扫描），或在终端运行：
+
+```bash
+mem capture --since 7d --dry-run --l1-only   # 0 token 本地规则初筛预览
+MEMORYS_API_KEY=... mem capture --since 7d --dry-run
+```
 
 ### MCP 工具
 
@@ -152,9 +169,9 @@ open build.noindex/MemoryS.app
 
 **MCP 工具层只读隔离**适用于正式 Vault 内容。Agent 可通过 MCP 提交草稿，用户在控制台审阅后发布。同一操作系统账号下的程序仍保留原有文件权限。
 
-### 可选的 AI 冲突检查
+### 可选的 AI 辅助模型
 
-可在控制台配置兼容 OpenAI Chat Completions 的端点。发起检查时，该端点会收到草稿和同一作用域的现行卡片。模型意见供审阅参考，发布可独立进行。
+可在「连接与设置」中配置任意兼容 OpenAI Chat Completions 的端点（本机 Ollama 可使用 `http://localhost`），用于驱动「自动发现待审」和审阅页的「AI 查冲突」。不配置不影响日常本地召回与手工发布。
 
 ## 配置与环境变量
 
