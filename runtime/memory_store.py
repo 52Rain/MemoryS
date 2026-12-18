@@ -321,7 +321,11 @@ def connect_db_file(db_path: Path) -> sqlite3.Connection:
         except OSError:
             pass
     db = sqlite3.connect(target, timeout=20)
-    return ensure_schema(db)
+    try:
+        return ensure_schema(db)
+    except BaseException:
+        db.close()
+        raise
 
 
 def connect_db(data_dir: Path | None = None) -> sqlite3.Connection:
@@ -338,7 +342,11 @@ def _open_telemetry_db(data_dir: Path | None = None, *, timeout: float = 0.03) -
         except OSError:
             pass
     db = sqlite3.connect(base / "workspace.sqlite3", timeout=timeout)
-    return ensure_telemetry_schema(db)
+    try:
+        return ensure_telemetry_schema(db)
+    except BaseException:
+        db.close()
+        raise
 
 
 def record_card_recalls(
