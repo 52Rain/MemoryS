@@ -59,6 +59,7 @@ def _age_file(path: Path, minutes_ago: float = 15.0) -> None:
 class AutoCaptureTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name).resolve()
         self.vault = ms.init_vault(self.base / "vault", with_demo=False)
         self.data_dir = self.base / "data"
@@ -73,9 +74,6 @@ class AutoCaptureTests(unittest.TestCase):
             p.mkdir(parents=True)
         MockCaptureLLM.received_payloads = []
         MockCaptureLLM.next_response = {"candidates": []}
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def _start_mock_server(self):
         with skip_if_bind_denied():
@@ -312,10 +310,7 @@ class AutoCaptureTests(unittest.TestCase):
         self.assertEqual(third["deduped_count"], 1)
 
     def test_backend_capture_action_auto_capture_config_and_preserve_paths(self):
-        with patch.multiple(b, BASE=self.data_dir, HOME=self.base):
-            db = b.connect(self.data_dir)
-            self.addCleanup(db.close)
-
+        with patch.multiple(b, BASE=self.data_dir, HOME=self.base), contextlib.closing(b.connect(self.data_dir)) as db:
             # autoCaptureOnOpen persists and survives partial saveConfig
             saved = b.dispatch(db, "saveConfig", {**b.DEFAULT, "autoCaptureOnOpen": True}, "", vault=self.vault)
             self.assertTrue(saved["autoCaptureOnOpen"])
