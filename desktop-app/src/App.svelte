@@ -37,6 +37,13 @@
   ScanSearch,
   LoaderCircle,
   Clock,
+  BookMarked,
+  ShieldCheck,
+  HeartPulse,
+  CircleCheck,
+  FileSearch,
+  History,
+  Moon,
  } from 'lucide-svelte';
  import { DICT } from './i18n.js';
  import { renderMarkdown } from './markdown.js';
@@ -87,6 +94,22 @@
   { hours: 720, maxSessions: 200 },
  ];
 
+ const EMPTY_HEALTH = {
+  generated_at: '',
+  stale_days: 90,
+  counts: {
+   frequent_gaps: 0,
+   hot_stale_cards: 0,
+   unverified_refs: 0,
+   dormant_cards: 0,
+   total_actionable: 0,
+  },
+  frequent_gaps: [],
+  hot_stale_cards: [],
+  unverified_refs: [],
+  dormant_cards: [],
+ };
+
  let page = $state(pageIds.includes(route) ? route : 'library');
  let data = $state({
   vault_path: '',
@@ -114,16 +137,20 @@
   },
   hasKey: false,
   runtime_mode: isNative ? 'native' : 'web',
+  health: EMPTY_HEALTH,
  });
  let ready = $state(false);
  let search = $state('');
  let scopeFilter = $state('');
+ let sourceFilter = $state('');
  let includeHistory = $state(false);
+ let healthOpen = $state(false);
  let reviewSearch = $state('');
  let cardId = $state('');
  let proposalId = $state('');
  let selected = $state([]);
  let publishTargets = $state([]);
+ let publishEdits = $state({});
  let modal = $state('');
  let busy = $state('');
  let notice = $state('');
@@ -173,6 +200,13 @@
  let formTarget = $state('');
  let formUseWhen = $state('');
  let formQuote = $state('');
+ let formSourceType = $state('owner');
+ let formTrust = $state('verbatim');
+ let formTrustTouched = $state(false);
+
+ // Review detail inline provenance staging
+ let reviewSourceType = $state('owner');
+ let reviewTrust = $state('verbatim');
 
  let searchInput = $state();
  let dialog = $state();
@@ -181,10 +215,31 @@
  let returnFocus;
  let lock = false;
 
+ function isExternalRef(item) {
+  return item?.source_type === 'external_ref';
+ }
+
+ function isSummaryTrust(item) {
+  return item?.trust === 'summary';
+ }
+
+ function normalizeSourceType(item) {
+  return item?.source_type === 'external_ref' ? 'external_ref' : 'owner';
+ }
+
+ function normalizeTrustForEdit(item) {
+  if (item?.trust === 'summary' || item?.trust === 'verbatim') return item.trust;
+  return normalizeSourceType(item) === 'external_ref' ? 'summary' : 'verbatim';
+ }
+
  const cards = $derived(
   data.cards.filter((c) => {
    if (!includeHistory && c.status !== 'active') return false;
    if (scopeFilter && c.scope !== scopeFilter) return false;
+   if (sourceFilter === 'owner' && isExternalRef(c)) return false;
+   if (sourceFilter === 'external_ref' && !isExternalRef(c)) return false;
+   if (sourceFilter === 'summary' && !isSummaryTrust(c)) return false;
+   if (sourceFilter === 'unverified' && !isExternalRef(c) && !isSummaryTrust(c)) return false;
    if (!search.trim()) return true;
    const q = search.trim().toLowerCase();
    return [c.title, c.body, c.project, c.scope_label, c.source, ...(c.use_when || [])]
@@ -194,6 +249,16 @@
   })
  );
  const card = $derived(cards.find((c) => c.id === cardId) || cards[0]);
+
+ const health = $derived(data.health || EMPTY_HEALTH);
+ const gapCount = $derived(health.frequent_gaps?.length ?? health.counts?.frequent_gaps ?? 0);
+ const staleCount = $derived(health.hot_stale_cards?.length ?? health.counts?.hot_stale_cards ?? 0);
+ const unverifiedCount = $derived(health.unverified_refs?.length ?? health.counts?.unverified_refs ?? 0);
+ const dormantCount = $derived(health.dormant_cards?.length ?? health.counts?.dormant_cards ?? 0);
+ const hasAnyHints = $derived(gapCount + staleCount + unverifiedCount + dormantCount > 0);
+ const isSelectedCardHotStale = $derived(
+  !!card && (health.hot_stale_cards || []).some((item) => item.id === card.id)
+ );
 
  const proposals = $derived(
   data.proposals.filter((p) => {
@@ -207,6 +272,11 @@
  );
  const proposal = $derived(proposals.find((p) => p.id === proposalId) || proposals[0]);
  const chosen = $derived(data.proposals.filter((p) => selected.includes(p.id)));
+ const reviewProvenanceDirty = $derived(
+  !!proposal &&
+   (reviewSourceType !== normalizeSourceType(proposal) ||
+    reviewTrust !== normalizeTrustForEdit(proposal))
+ );
 
  const resolvedFormScope = $derived.by(() => {
   if (formScopeType === 'existing_project') {
@@ -271,6 +341,10 @@
  const hasUnsavedProject = $derived(projectDirty || !!newAliasInput.trim());
 
  $effect(() => {
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+ });
+
+ $effect(() => {
   const _cid = card?.id;
   if (_cid && libraryScroll) libraryScroll.scrollTop = 0;
  });
@@ -278,6 +352,13 @@
  $effect(() => {
   const _pid = proposal?.id;
   if (_pid && reviewScroll) reviewScroll.scrollTop = 0;
+ });
+
+ $effect(() => {
+  if (proposal) {
+   reviewSourceType = normalizeSourceType(proposal);
+   reviewTrust = normalizeTrustForEdit(proposal);
+  }
  });
 
  $effect(() => {
@@ -442,6 +523,26 @@
   formTarget = opts.target || '';
   formUseWhen = Array.isArray(opts.use_when) ? opts.use_when.join(', ') : (opts.use_when || '');
   formQuote = opts.quote || '';
+  formSourceType = opts.source_type === 'external_ref' ? 'external_ref' : 'owner';
+  formTrust =
+   opts.trust === 'summary' || opts.trust === 'verbatim'
+    ? opts.trust
+    : formSourceType === 'external_ref'
+      ? 'summary'
+      : 'verbatim';
+  formTrustTouched = false;
+ }
+
+ function setFormSourceType(next) {
+  formSourceType = next;
+  if (formMode === 'create' && !formTrustTouched) {
+   formTrust = next === 'external_ref' ? 'summary' : 'verbatim';
+  }
+ }
+
+ function setFormTrust(next) {
+  formTrust = next;
+  formTrustTouched = true;
  }
 
  async function openModal(name, opts = {}) {
@@ -462,6 +563,8 @@
     target: card.id,
     use_when: card.use_when || [],
     quote: '',
+    source_type: normalizeSourceType(card),
+    trust: normalizeTrustForEdit(card),
    });
    modal = 'proposalForm';
   } else if (name === 'edit' && proposal) {
@@ -475,10 +578,24 @@
     target: proposal.target,
     use_when: proposal.use_when || [],
     quote: proposal.quote || '',
+    source_type: normalizeSourceType(proposal),
+    trust: normalizeTrustForEdit(proposal),
    });
    modal = 'proposalForm';
   } else if (name === 'publish') {
    publishTargets = opts.items || chosen;
+   const nextEdits = {};
+   for (const item of publishTargets) {
+    if (proposal && item.id === proposal.id) {
+     nextEdits[item.id] = { source_type: reviewSourceType, trust: reviewTrust };
+    } else {
+     nextEdits[item.id] = {
+      source_type: normalizeSourceType(item),
+      trust: normalizeTrustForEdit(item),
+     };
+    }
+   }
+   publishEdits = nextEdits;
    modal = 'publish';
   } else {
    modal = name;
@@ -675,6 +792,8 @@
     target: formTarget,
     use_when: formUseWhen,
     quote: formQuote,
+    source_type: formSourceType,
+    trust: formTrust,
    };
    if (formMode === 'edit') {
     await rpc('editProposal', { id: formProposalId, ...payload });
@@ -694,6 +813,26 @@
   });
  }
 
+ async function saveReviewProvenance() {
+  if (!proposal) return;
+  await run('saveProvenance', async () => {
+   await rpc('editProposal', {
+    id: proposal.id,
+    scope: proposal.scope,
+    title: proposal.title,
+    body: proposal.body,
+    effective_from: proposal.effective_from,
+    target: proposal.target || '',
+    use_when: proposal.use_when || [],
+    quote: proposal.quote || '',
+    source_type: reviewSourceType,
+    trust: reviewTrust,
+   });
+   notice = t.notices.provenanceUpdated;
+   await refresh();
+  });
+ }
+
  async function execute(name) {
   await run(name, async () => {
    if (name === 'review') {
@@ -705,12 +844,34 @@
     notice = t.notices.ignored;
    }
    if (name === 'publish') {
+    for (const item of publishTargets) {
+     const edited = publishEdits[item.id];
+     if (
+      edited &&
+      (edited.source_type !== normalizeSourceType(item) ||
+       edited.trust !== normalizeTrustForEdit(item))
+     ) {
+      await rpc('editProposal', {
+       id: item.id,
+       scope: item.scope,
+       title: item.title,
+       body: item.body,
+       effective_from: item.effective_from,
+       target: item.target || '',
+       use_when: item.use_when || [],
+       quote: item.quote || '',
+       source_type: edited.source_type,
+       trust: edited.trust,
+      });
+     }
+    }
     const ids = publishTargets.map((x) => x.id);
     const r = await rpc('publish', { ids });
     notice = r.cancelled ? t.notices.cancelled : t.notices.published(r.count, r.revision);
     if (!r.cancelled) {
      selected = selected.filter((id) => !ids.includes(id));
      publishTargets = [];
+     publishEdits = {};
     }
    }
    if (name === 'archive' && card) {
@@ -843,9 +1004,72 @@
  function jumpToCard(id) {
   includeHistory = true;
   scopeFilter = '';
+  sourceFilter = '';
   search = '';
   cardId = id;
   mobileDetail = true;
+ }
+
+ async function inspectCard(id) {
+  const found = data.cards.find((c) => c.id === id);
+  if (found && found.status !== 'active') includeHistory = true;
+  const visible = cards.some((c) => c.id === id);
+  if (!visible) {
+   scopeFilter = '';
+   sourceFilter = '';
+   search = '';
+  }
+  cardId = id;
+  mobileDetail = true;
+  await tick();
+  document.querySelector('.index-list .entry.current')?.scrollIntoView({ block: 'nearest' });
+ }
+
+ function resolveGapScope(hint) {
+  const raw = String(hint || '').trim();
+  if (raw === 'shared/preferences' || raw === 'shared/methods' || raw === 'shared/domain') {
+   return raw;
+  }
+  if (raw) {
+   const lower = raw.toLowerCase();
+   const match = (data.projects || []).find(
+    (p) =>
+     p.scope.toLowerCase() === lower ||
+     p.project_id.toLowerCase() === lower ||
+     p.title.toLowerCase() === lower
+   );
+   if (match) return match.scope;
+  }
+  return 'shared/domain';
+ }
+
+ function draftFromGap(gap) {
+  const q = String(gap?.query_text || '').trim();
+  openModal('create', {
+   scope: resolveGapScope(gap?.scope_hint),
+   title: q.slice(0, 120),
+   body: q,
+   use_when: q.slice(0, 100),
+   quote: t.gapQuotePrefill(q, gap?.miss_count || 1),
+   source_type: 'owner',
+   trust: 'verbatim',
+  });
+ }
+
+ async function dismissGap(gap) {
+  await run(`dismiss:${gap.id}`, async () => {
+   await rpc('dismiss_gap', { id: gap.id });
+   notice = t.notices.gapDismissed;
+   await refresh();
+  });
+ }
+
+ async function markCardReviewed(item) {
+  await run(`reviewed:${item.id}`, async () => {
+   const r = await rpc('mark_card_reviewed', { id: item.id });
+   notice = t.notices.cardReviewed(item.title || item.id, r.reviewed_at || todayIso(), r.revision || '');
+   await refresh();
+  });
  }
 
  function shortcuts(e) {
@@ -1013,9 +1237,9 @@
    {/if}
 
    {#if page === 'library'}
-    <div class="toolbar">
+    <search class="toolbar">
      <label class="search">
-      <Search size={17} />
+      <Search size={17} aria-hidden="true" />
       <input
        aria-label={t.searchPlaceholder}
        placeholder={t.searchPlaceholder}
@@ -1024,9 +1248,9 @@
       />
       <kbd>⌘ K</kbd>
      </label>
-     <label class="filter">
-      <ListFilter size={15} />
-      <select aria-label={t.allScopes} bind:value={scopeFilter}>
+     <label class="filter" for="library-scope-filter">
+      <ListFilter size={15} aria-hidden="true" />
+      <select id="library-scope-filter" aria-label={t.allScopes} bind:value={scopeFilter}>
        <option value="">{t.allScopes}</option>
        <option value="shared/preferences">{t.scopePreferences}</option>
        <option value="shared/methods">{t.scopeMethods}</option>
@@ -1035,13 +1259,218 @@
         <option value={p.scope}>{t.scopeProjectPrefix}{p.title}</option>
        {/each}
       </select>
-      <ChevronDown size={14} />
+      <ChevronDown size={14} aria-hidden="true" />
+     </label>
+     <label class="filter source-filter" for="library-source-filter">
+      <ShieldCheck size={15} aria-hidden="true" />
+      <select id="library-source-filter" aria-label={t.sourceFilterAria} bind:value={sourceFilter}>
+       <option value="">{t.allSources}</option>
+       <option value="owner">{t.sourceFilterOwner}</option>
+       <option value="external_ref">{t.sourceFilterExternal}</option>
+       <option value="summary">{t.sourceFilterSummary}</option>
+       <option value="unverified">{t.sourceFilterUnverified}</option>
+      </select>
+      <ChevronDown size={14} aria-hidden="true" />
      </label>
      <label class="history-toggle">
       <input type="checkbox" bind:checked={includeHistory} />
       <span>{t.includeHistory}</span>
      </label>
-    </div>
+    </search>
+
+    {#if ready}
+     {#if hasAnyHints}
+      <details class="health-bar" bind:open={healthOpen}>
+       <summary class="health-summary">
+        <span class="health-summary-main">
+         <ChevronRight size={15} class="disclosure-chevron" aria-hidden="true" />
+         <HeartPulse size={15} class="health-icon" aria-hidden="true" />
+         <strong class="health-label">{t.healthTitle}</strong>
+         <span class="health-pills">
+          {#if gapCount > 0}
+           <span class="pill health-pill-gap">{t.healthGapPill(gapCount)}</span>
+          {/if}
+          {#if staleCount > 0}
+           <span class="pill health-pill-stale">{t.healthStalePill(staleCount)}</span>
+          {/if}
+          {#if unverifiedCount > 0}
+           <span class="pill health-pill-ref">{t.healthUnverifiedPill(unverifiedCount)}</span>
+          {/if}
+          {#if dormantCount > 0}
+           <span class="pill health-pill-dormant">{t.healthDormantPill(dormantCount)}</span>
+          {/if}
+         </span>
+        </span>
+        <span class="health-toggle-hint">{healthOpen ? t.healthCollapse : t.healthExpand}</span>
+       </summary>
+
+       <div class="health-body">
+        {#if gapCount > 0}
+         <div class="health-group">
+          <div class="health-group-head">
+           <FileSearch size={14} aria-hidden="true" />
+           <span>{t.healthGapsHeading}</span>
+           <span class="health-group-count">{gapCount}</span>
+          </div>
+          <ul class="health-list" role="list">
+           {#each health.frequent_gaps as gap (gap.id)}
+            <li class="health-item">
+             <div class="health-item-copy">
+              <span class="health-item-title">“{gap.query_text}”</span>
+              <span class="health-item-meta">
+               <span>{t.healthMissMeta(gap.miss_count)}</span>
+               {#if gap.scope_hint}
+                <span class="dot-sep" aria-hidden="true"></span>
+                <span>{scopeText(gap.scope_hint, gap.scope_hint)}</span>
+               {/if}
+              </span>
+             </div>
+             <div class="health-item-actions">
+              <button
+               type="button"
+               class="outline btn-sm"
+               disabled={!!busy}
+               aria-label={`${t.healthDraftBtn}: ${gap.query_text}`}
+               onclick={() => draftFromGap(gap)}
+              >
+               <Plus size={13} aria-hidden="true" />{t.healthDraftBtn}
+              </button>
+              <button
+               type="button"
+               class="subtle btn-sm"
+               disabled={!!busy}
+               aria-label={`${t.healthDismissBtn}: ${gap.query_text}`}
+               onclick={() => dismissGap(gap)}
+              >
+               {t.healthDismissBtn}
+              </button>
+             </div>
+            </li>
+           {/each}
+          </ul>
+         </div>
+        {/if}
+
+        {#if staleCount > 0}
+         <div class="health-group">
+          <div class="health-group-head">
+           <History size={14} aria-hidden="true" />
+           <span>{t.healthStaleHeading}</span>
+           <span class="health-group-count">{staleCount}</span>
+          </div>
+          <ul class="health-list" role="list">
+           {#each health.hot_stale_cards as item (item.id)}
+            <li class="health-item">
+             <div class="health-item-copy">
+              <span class="health-item-title">{item.title}</span>
+              <span class="health-item-meta">
+               <span>{scopeText(item.scope, item.scope_label)}</span>
+               <span class="dot-sep" aria-hidden="true"></span>
+               <span>{t.healthStaleMeta(item.recall_count, item.age_days)}</span>
+              </span>
+             </div>
+             <div class="health-item-actions">
+              <button
+               type="button"
+               class="outline btn-sm"
+               disabled={!!busy}
+               aria-label={`${t.healthMarkReviewedBtn}: ${item.title}`}
+               onclick={() => markCardReviewed(item)}
+              >
+               <ShieldCheck size={13} aria-hidden="true" />{busy === `reviewed:${item.id}`
+                ? t.markingReviewedBtn
+                : t.healthMarkReviewedBtn}
+              </button>
+              <button
+               type="button"
+               class="subtle btn-sm"
+               aria-label={`${t.healthInspectBtn}: ${item.title}`}
+               onclick={() => inspectCard(item.id)}
+              >
+               {t.healthInspectBtn}
+              </button>
+             </div>
+            </li>
+           {/each}
+          </ul>
+         </div>
+        {/if}
+
+        {#if unverifiedCount > 0}
+         <div class="health-group">
+          <div class="health-group-head">
+           <BookMarked size={14} aria-hidden="true" />
+           <span>{t.healthUnverifiedHeading}</span>
+           <span class="health-group-count">{unverifiedCount}</span>
+          </div>
+          <ul class="health-list" role="list">
+           {#each health.unverified_refs as item (item.id)}
+            <li class="health-item">
+             <div class="health-item-copy">
+              <span class="health-item-title">{item.title}</span>
+              <span class="health-item-meta">
+               <span>{scopeText(item.scope, item.scope_label)}</span>
+               {#if isExternalRef(item)}
+                <span class="pill pill-external">{t.sourceType.external_ref}</span>
+               {/if}
+               {#if isSummaryTrust(item)}
+                <span class="pill pill-summary">{t.trustLevel.summary}</span>
+               {/if}
+              </span>
+             </div>
+             <div class="health-item-actions">
+              <button
+               type="button"
+               class="outline btn-sm"
+               aria-label={`${t.healthVerifyBtn}: ${item.title}`}
+               onclick={() => inspectCard(item.id)}
+              >
+               {t.healthVerifyBtn}
+              </button>
+             </div>
+            </li>
+           {/each}
+          </ul>
+         </div>
+        {/if}
+
+        {#if dormantCount > 0}
+         <details class="health-dormant">
+          <summary class="health-dormant-summary">
+           <ChevronRight size={14} class="disclosure-chevron" aria-hidden="true" />
+           <Moon size={13} aria-hidden="true" />
+           <span class="health-dormant-title">{t.healthDormantHeading}</span>
+           <span class="health-group-count">{dormantCount}</span>
+           <span class="health-dormant-sub">{t.healthDormantSub(health.stale_days || 90)}</span>
+          </summary>
+          <ul class="health-dormant-list" role="list">
+           {#each health.dormant_cards as item (item.id)}
+            <li>
+             <button
+              type="button"
+              class="health-dormant-btn"
+              onclick={() => inspectCard(item.id)}
+             >
+              <span class="health-dormant-name">{item.title}</span>
+              <span class="health-dormant-meta">
+               {scopeText(item.scope, item.scope_label)} · {t.healthDormantAge(item.age_days)}
+              </span>
+             </button>
+            </li>
+           {/each}
+          </ul>
+         </details>
+        {/if}
+       </div>
+      </details>
+     {:else}
+      <div class="health-bar health-clear">
+       <CircleCheck size={15} class="health-clear-icon" aria-hidden="true" />
+       <strong class="health-label">{t.healthTitle}</strong>
+       <span class="health-clear-text">{t.healthAllClear}</span>
+      </div>
+     {/if}
+    {/if}
 
     <div class="workspace" class:detailOpen={mobileDetail}>
      <div class="index">
@@ -1058,9 +1487,15 @@
          }}
         >
          <span class="entry-meta">
-          <FileText size={14} />{scopeText(c.scope, c.project)}
+          <FileText size={14} aria-hidden="true" />{scopeText(c.scope, c.project)}
           {#if c.status !== 'active'}
            <span class="pill status-{c.status}">{statusText(c.status)}</span>
+          {/if}
+          {#if isExternalRef(c)}
+           <span class="pill pill-external"><BookMarked size={11} aria-hidden="true" />{t.sourceType.external_ref}</span>
+          {/if}
+          {#if isSummaryTrust(c)}
+           <span class="pill pill-summary">{t.trustLevel.summary}</span>
           {/if}
          </span>
          <b>{c.title}</b>
@@ -1081,18 +1516,45 @@
        </button>
        {#if card}
         <div class="doc-meta">
-         <span class="type"><FileText size={14} />{kindText(card.kind)}</span>
+         <span class="type"><FileText size={14} aria-hidden="true" />{kindText(card.kind)}</span>
          <span>{scopeText(card.scope, card.scope_label)}</span>
          <span class="pill status-{card.status}">{statusText(card.status)}</span>
+         {#if isExternalRef(card)}
+          <span class="pill pill-external"><BookMarked size={12} aria-hidden="true" />{t.sourceType.external_ref}</span>
+         {/if}
+         {#if isSummaryTrust(card)}
+          <span class="pill pill-summary">{t.trustLevel.summary}</span>
+         {/if}
         </div>
         <h2>{card.title}</h2>
         <div class="properties">
          <span>
-          <CalendarDays size={15} />
+          <CalendarDays size={15} aria-hidden="true" />
           {t.effectiveRange(card.effective_from, card.effective_until)}
          </span>
-         <span><GitCommitHorizontal size={15} />{card.version}</span>
+         {#if card.reviewed_at}
+          <span>
+           <ShieldCheck size={15} aria-hidden="true" />
+           {t.reviewedAtLabel(card.reviewed_at)}
+          </span>
+         {/if}
+         <span><GitCommitHorizontal size={15} aria-hidden="true" />{card.version}</span>
         </div>
+
+        {#if isExternalRef(card) || isSummaryTrust(card)}
+         <div class="provenance-callout">
+          <BookMarked size={15} aria-hidden="true" />
+          <span>
+           {#if isExternalRef(card) && isSummaryTrust(card)}
+            {t.externalSummaryBanner}
+           {:else if isExternalRef(card)}
+            {t.externalRefBanner}
+           {:else}
+            {t.summaryBanner}
+           {/if}
+          </span>
+         </div>
+        {/if}
 
         {#if card.use_when?.length}
          <div class="tags-row">
@@ -1135,12 +1597,13 @@
         <div class="empty">
          <Search size={26} />
          <h3>{ready ? t.emptyLibraryTitle : t.emptyLibraryLoading}</h3>
-         {#if search || scopeFilter || !includeHistory}
+         {#if search || scopeFilter || sourceFilter || !includeHistory}
           <button
            class="outline"
            onclick={() => {
             search = '';
             scopeFilter = '';
+            sourceFilter = '';
             includeHistory = true;
            }}
           >
@@ -1154,11 +1617,22 @@
       {#if card}
        <div class="reading-footer">
         <button class="primary" disabled={!!busy} onclick={() => openModal('revise')}>
-         <Pencil size={15} />{t.revise}
+         <Pencil size={15} aria-hidden="true" />{t.revise}
         </button>
+        {#if isSelectedCardHotStale && card.status === 'active'}
+         <button
+          class="outline"
+          disabled={!!busy}
+          onclick={() => markCardReviewed(card)}
+         >
+          <ShieldCheck size={15} aria-hidden="true" />{busy === `reviewed:${card.id}`
+           ? t.markingReviewedBtn
+           : t.markReviewedBtn}
+         </button>
+        {/if}
         {#if card.status === 'active'}
          <button class="outline danger-outline" disabled={!!busy} onclick={() => openModal('archive')}>
-          <Archive size={15} />{t.archive}
+          <Archive size={15} aria-hidden="true" />{t.archive}
          </button>
         {/if}
         <button class="outline" disabled={!!busy} onclick={() => openCardExternal('obsidian')}>
@@ -1230,7 +1704,15 @@
            mobileDetail = true;
           }}
          >
-          <span class="entry-meta">{scopeText(p.scope, p.scope_label)} · {p.client || 'Manual'}</span>
+          <span class="entry-meta">
+           <span>{scopeText(p.scope, p.scope_label)} · {p.client || 'Manual'}</span>
+           {#if isExternalRef(p)}
+            <span class="pill pill-external"><BookMarked size={11} aria-hidden="true" />{t.sourceType.external_ref}</span>
+           {/if}
+           {#if isSummaryTrust(p)}
+            <span class="pill pill-summary">{t.trustLevel.summary}</span>
+           {/if}
+          </span>
           <b>{p.title}</b>
           <small>
            {statusText(p.state)} · {p.effective_from}
@@ -1258,6 +1740,12 @@
          <span>{scopeText(proposal.scope, proposal.scope_label)}</span>
          <span>{t.effectiveDate} {proposal.effective_from}</span>
          <span class="pill">{proposal.target ? t.revisionPill(proposal.target) : t.newEntryTag}</span>
+         {#if isExternalRef(proposal)}
+          <span class="pill pill-external"><BookMarked size={12} aria-hidden="true" />{t.sourceType.external_ref}</span>
+         {/if}
+         {#if isSummaryTrust(proposal)}
+          <span class="pill pill-summary">{t.trustLevel.summary}</span>
+         {/if}
         </div>
         <h2>{proposal.title}</h2>
 
@@ -1283,6 +1771,89 @@
           </div>
          </div>
         {/if}
+
+        {#key proposal.id}
+        <div class="review-section provenance-review-box">
+         <form
+          onsubmit={(e) => {
+           e.preventDefault();
+           saveReviewProvenance();
+          }}
+         >
+          <div class="provenance-review-head">
+           <div>
+            <h3>{t.reviewProvenanceHeading}</h3>
+            <small>{t.reviewProvenanceHint}</small>
+           </div>
+           {#if reviewProvenanceDirty}
+            <button type="submit" class="outline btn-sm" disabled={!!busy}>
+             <Check size={14} aria-hidden="true" />{busy === 'saveProvenance' ? t.saving : t.reviewProvenanceSave}
+            </button>
+           {/if}
+          </div>
+          <div class="provenance-controls-row">
+           <fieldset class="seg-fieldset">
+            <legend>{t.sourceTypeLabel}</legend>
+            <div class="seg-group">
+             <div class="seg-item">
+              <input
+               id="rev-src-owner"
+               class="visually-hidden"
+               type="radio"
+               name="rev-source-type"
+               value="owner"
+               checked={reviewSourceType === 'owner'}
+               onchange={() => (reviewSourceType = 'owner')}
+              />
+              <label for="rev-src-owner" class="seg-opt">{t.sourceType.owner}</label>
+             </div>
+             <div class="seg-item">
+              <input
+               id="rev-src-ext"
+               class="visually-hidden"
+               type="radio"
+               name="rev-source-type"
+               value="external_ref"
+               checked={reviewSourceType === 'external_ref'}
+               onchange={() => (reviewSourceType = 'external_ref')}
+              />
+              <label for="rev-src-ext" class="seg-opt">{t.sourceType.external_ref}</label>
+             </div>
+            </div>
+           </fieldset>
+           <fieldset class="seg-fieldset">
+            <legend>{t.trustLabel}</legend>
+            <div class="seg-group">
+             <div class="seg-item">
+              <input
+               id="rev-trust-verbatim"
+               class="visually-hidden"
+               type="radio"
+               name="rev-trust"
+               value="verbatim"
+               checked={reviewTrust === 'verbatim'}
+               onchange={() => (reviewTrust = 'verbatim')}
+              />
+              <label for="rev-trust-verbatim" class="seg-opt">{t.trustLevel.verbatim}</label>
+             </div>
+             <div class="seg-item">
+              <input
+               id="rev-trust-summary"
+               class="visually-hidden"
+               type="radio"
+               name="rev-trust"
+               value="summary"
+               checked={reviewTrust === 'summary'}
+               onchange={() => (reviewTrust = 'summary')}
+              />
+              <label for="rev-trust-summary" class="seg-opt">{t.trustLevel.summary}</label>
+             </div>
+            </div>
+           </fieldset>
+          </div>
+         </form>
+        </div>
+        {/key}
 
         <div class="review-section">
          <h3>{t.aiCheckHeading}</h3>
@@ -1985,7 +2556,7 @@
 
    <label>
     {t.bodyLabel}
-    <textarea rows="10" placeholder={t.bodyPlaceholder} maxlength="8000" bind:value={formBody}></textarea>
+    <textarea rows="5" placeholder={t.bodyPlaceholder} maxlength="8000" bind:value={formBody}></textarea>
    </label>
 
    <div class="form-row-2">
@@ -2003,6 +2574,72 @@
      </select>
     </label>
    </div>
+
+   <fieldset class="provenance-modal-fieldset">
+    <legend>{t.provenanceLegend}</legend>
+    <div class="provenance-modal-grid">
+     <fieldset class="seg-fieldset">
+      <legend>{t.sourceTypeLabel}</legend>
+      <div class="seg-group">
+       <div class="seg-item">
+        <input
+         id="form-src-owner"
+         class="visually-hidden"
+         type="radio"
+         name="form-source-type"
+         value="owner"
+         checked={formSourceType === 'owner'}
+         onchange={() => setFormSourceType('owner')}
+        />
+        <label for="form-src-owner" class="seg-opt">{t.sourceType.owner}</label>
+       </div>
+       <div class="seg-item">
+        <input
+         id="form-src-ext"
+         class="visually-hidden"
+         type="radio"
+         name="form-source-type"
+         value="external_ref"
+         checked={formSourceType === 'external_ref'}
+         onchange={() => setFormSourceType('external_ref')}
+        />
+        <label for="form-src-ext" class="seg-opt">{t.sourceType.external_ref}</label>
+       </div>
+      </div>
+      <small class="seg-hint">{t.sourceTypeHint[formSourceType]}</small>
+     </fieldset>
+     <fieldset class="seg-fieldset">
+      <legend>{t.trustLabel}</legend>
+      <div class="seg-group">
+       <div class="seg-item">
+        <input
+         id="form-trust-verbatim"
+         class="visually-hidden"
+         type="radio"
+         name="form-trust"
+         value="verbatim"
+         checked={formTrust === 'verbatim'}
+         onchange={() => setFormTrust('verbatim')}
+        />
+        <label for="form-trust-verbatim" class="seg-opt">{t.trustLevel.verbatim}</label>
+       </div>
+       <div class="seg-item">
+        <input
+         id="form-trust-summary"
+         class="visually-hidden"
+         type="radio"
+         name="form-trust"
+         value="summary"
+         checked={formTrust === 'summary'}
+         onchange={() => setFormTrust('summary')}
+        />
+        <label for="form-trust-summary" class="seg-opt">{t.trustLevel.summary}</label>
+       </div>
+      </div>
+      <small class="seg-hint">{t.trustHint[formTrust]}</small>
+     </fieldset>
+    </div>
+   </fieldset>
 
    <label>
     {t.triggersLabel}
@@ -2038,16 +2675,55 @@
 
   {:else if modal === 'publish'}
    <p>{t.publishConfirmText(publishTargets.length)}</p>
-   <ul>
-    {#each publishTargets as p}
-     <li>{p.title} ({scopeText(p.scope, p.scope_label)})</li>
+   <small class="publish-provenance-note">{t.publishProvenanceNote}</small>
+   <ul class="publish-list" role="list">
+    {#each publishTargets as p (p.id)}
+     {@const edit = publishEdits[p.id] || { source_type: normalizeSourceType(p), trust: normalizeTrustForEdit(p) }}
+     <li class="publish-item">
+      <div class="publish-item-info">
+       <strong>{p.title}</strong>
+       <small>{scopeText(p.scope, p.scope_label)}</small>
+      </div>
+      <div class="publish-item-controls">
+       <select
+        class="publish-mini-select"
+        aria-label={`${t.sourceTypeLabel}: ${p.title}`}
+        value={edit.source_type}
+        onchange={(e) => {
+         const nextSrc = e.currentTarget.value;
+         publishEdits = {
+          ...publishEdits,
+          [p.id]: { ...edit, source_type: nextSrc },
+         };
+        }}
+       >
+        <option value="owner">{t.sourceType.owner}</option>
+        <option value="external_ref">{t.sourceType.external_ref}</option>
+       </select>
+       <select
+        class="publish-mini-select"
+        aria-label={`${t.trustLabel}: ${p.title}`}
+        value={edit.trust}
+        onchange={(e) => {
+         const nextTrust = e.currentTarget.value;
+         publishEdits = {
+          ...publishEdits,
+          [p.id]: { ...edit, trust: nextTrust },
+         };
+        }}
+       >
+        <option value="verbatim">{t.trustLevel.verbatim}</option>
+        <option value="summary">{t.trustLevel.summary}</option>
+       </select>
+      </div>
+     </li>
     {/each}
    </ul>
    <div class="actions">
-    <button class="primary" disabled={!!busy || !publishTargets.length} onclick={() => execute('publish')}>
+    <button type="button" class="primary" disabled={!!busy || !publishTargets.length} onclick={() => execute('publish')}>
      {t.confirmPublish}
     </button>
-    <button class="subtle" disabled={!!busy} onclick={close}>{t.cancel}</button>
+    <button type="button" class="subtle" disabled={!!busy} onclick={close}>{t.cancel}</button>
    </div>
 
   {:else if modal === 'ignore'}

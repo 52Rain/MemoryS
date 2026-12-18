@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import date
+from datetime import date, timedelta
 import io
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -751,6 +751,339 @@ class MemorySTests(unittest.TestCase):
         with patch.object(b, "model_call", side_effect=edit_during_request), self.assertRaisesRegex(ValueError, "changed"):
             b.dispatch(self.db, "reviewProposal", {"id":pid}, vault=self.vault, lock=lock)
         self.assertEqual(self.db.execute("SELECT opinion FROM proposals").fetchone()[0], "")
+
+    def test_provenance_legacy_compat_lifecycle_and_search_filter(self):
+        # Legacy demo cards default cleanly: source_type='owner', trust='', reviewed_at=effective_from
+        demo = ms.init_vault(self.base / "demo-prov", with_demo=True)
+        grace = mr.VaultReader(demo).cards["d-acme-billing-grace-v2"]
+        self.assertEqual(grace.source_type, "owner")
+        self.assertEqual(grace.trust, "")
+        self.assertEqual(grace.reviewed_at, "2026-06-15")
+
+        # Legacy DB migration adds source_type, trust, recall_stats, retrieval_gaps
+        old_dir = self.base / "legacy-prov-db"
+        old_dir.mkdir()
+        with contextlib.closing(sqlite3.connect(old_dir / "workspace.sqlite3")) as conn, conn:
+            conn.execute("CREATE TABLE proposals (id TEXT PRIMARY KEY, body TEXT, date TEXT, state TEXT)")
+            conn.execute("INSERT INTO proposals VALUES ('p-old', 'Old rule', '2026-01-01', 'pending')")
+        with contextlib.closing(ms.connect_db(old_dir)) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(proposals)").fetchall()}
+            self.assertIn("source_type", cols)
+            self.assertIn("trust", cols)
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            self.assertIn("recall_stats", tables)
+            self.assertIn("retrieval_gaps", tables)
+            listed = ms.list_proposals(conn, mr.VaultReader(self.vault))
+            self.assertEqual(listed[0]["source_type"], "owner")
+            self.assertEqual(listed[0]["trust"], "")
+
+        # Invalid source_type / trust rejected
+        with self.assertRaises(ValueError):
+            self.call("createProposal", scope="shared/domain", title="Bad", body="Body", source_type="other")
+        with self.assertRaises(ValueError):
+            self.call("createProposal", scope="shared/domain", title="Bad", body="Body", trust="rumor")
+
+        # External ref defaults trust to summary and preserves values across partial edit
+        p_ext = self.call(
+            "createProposal",
+            scope="shared/domain",
+            title="Stripe dunning retries",
+            body="External guide suggests retrying on days 1, 3, 5.",
+            effective_from="2026-10-01",
+            source_type="external_ref",
+        )
+        self.assertEqual(p_ext["source_type"], "external_ref")
+        self.assertEqual(p_ext["trust"], "summary")
+        edited = self.call(
+            "editProposal",
+            id=p_ext["id"],
+            scope="shared/domain",
+            title="Stripe dunning retry notes",
+            body="External guide suggests retrying on days 1, 3, 5, 7.",
+        )
+        self.assertEqual(edited["source_type"], "external_ref")
+        self.assertEqual(edited["trust"], "summary")
+
+        pub_ext = self.call("publish", ids=[p_ext["id"]])
+        ext_id = pub_ext["cards"][0]["id"]
+        p_own = self.call(
+            "createProposal",
+            scope="shared/domain",
+            title="Official dunning schedule",
+            body="We retry failed payments on days 2 and 6.",
+            effective_from="2026-10-01",
+            source_type="owner",
+            trust="verbatim",
+        )
+        own_id = self.call("publish", ids=[p_own["id"]])["cards"][0]["id"]
+
+        snap = self.call("snapshot")
+        cards_by_id = {c["id"]: c for c in snap["cards"]}
+        self.assertEqual(cards_by_id[ext_id]["source_type"], "external_ref")
+        self.assertEqual(cards_by_id[ext_id]["trust"], "summary")
+        self.assertEqual(cards_by_id[ext_id]["reviewed_at"], "2026-10-01")
+        self.assertEqual(cards_by_id[own_id]["source_type"], "owner")
+        self.assertEqual(cards_by_id[own_id]["trust"], "verbatim")
+
+        # Search filtering by source_type
+        reader = mr.VaultReader(self.vault)
+        self.assertEqual([c["id"] for c in reader.search(scope="shared/domain", source_type="external_ref")], [ext_id])
+        self.assertEqual([c["id"] for c in reader.search(scope="shared/domain", source_type="owner")], [own_id])
+
+        # Revision supersedes external_ref into confirmed owner verbatim card
+        p_rev = self.call(
+            "createProposal",
+            scope="shared/domain",
+            title="Confirmed dunning schedule",
+            body="Confirmed by finance: retry on days 1, 3, 5, 7.",
+            effective_from="2026-11-01",
+            target=ext_id,
+            source_type="owner",
+            trust="verbatim",
+        )
+        rev_id = self.call("publish", ids=[p_rev["id"]])["cards"][0]["id"]
+        reader2 = mr.VaultReader(self.vault)
+        self.assertEqual(reader2.cards[rev_id].source_type, "owner")
+        self.assertEqual(reader2.cards[rev_id].trust, "verbatim")
+        self.assertEqual(reader2.cards[ext_id].status, "superseded")
+
+    def test_mcp_provenance_and_telemetry_with_privacy_guard_and_cap(self):
+        before = self.contents()
+        # Privacy guard drops secrets & opt-out even past 160 chars
+        for blocked in (
+            "Check sk-proj1234567890abcdef123456 billing rule",
+            "password=SuperSecret2026! vault question",
+            "What is our refund limit? Please do not record this.",
+            ("enterprise billing refund question " * 8) + "ghp_1234567890abcdefghij1234",
+            ("enterprise billing refund question " * 8) + "保密勿记",
+        ):
+            self.assertFalse(ms.record_retrieval_gap(blocked, data_dir=self.data_dir))
+        for chatter in ("hi", "ok", "thanks!", "你好", "好的，谢谢", "/compact"):
+            self.assertFalse(ms.record_retrieval_gap(chatter, data_dir=self.data_dir))
+
+        # Truncation (<= 160 chars) & deduplication by query_hash
+        long_q = "What is our enterprise SLA penalty calculation rule for " + ("multi-region failover " * 10)
+        self.assertTrue(ms.record_retrieval_gap(long_q, scope_hint="project/acme", data_dir=self.data_dir))
+        self.assertTrue(ms.record_retrieval_gap(long_q.upper(), scope_hint="project/acme", data_dir=self.data_dir))
+        rows = self.db.execute("SELECT query_text, miss_count FROM retrieval_gaps").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertLessEqual(len(rows[0]["query_text"]), 160)
+        self.assertEqual(rows[0]["miss_count"], 2)
+
+        # Bounded row cap
+        for i in range(12):
+            ms.record_retrieval_gap(f"Enterprise approval rule variant {i} threshold", data_dir=self.data_dir, max_rows=5)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM retrieval_gaps").fetchone()[0], 5)
+        # Vault untouched by telemetry
+        self.assertEqual(self.contents(), before)
+
+        # MCP propose/search/read provenance + telemetry
+        proposed = mcp_server.handle_tool_call(
+            "memory_propose",
+            {
+                "scope": "shared/methods",
+                "title": "External RFC checklist",
+                "body": "Summary of external RFC review steps.",
+                "source_type": "external_ref",
+                "trust": "summary",
+            },
+            vault_path=self.vault,
+            app_data_dir=self.data_dir,
+        )
+        self.assertEqual(proposed["source_type"], "external_ref")
+        self.assertEqual(proposed["trust"], "summary")
+        cid = self.call("publish", ids=[proposed["proposal_id"]])["cards"][0]["id"]
+
+        res_ext = mcp_server.handle_tool_call(
+            "memory_search",
+            {"query": "RFC checklist", "source_type": "external_ref"},
+            vault_path=self.vault,
+            app_data_dir=self.data_dir,
+        )
+        self.assertEqual(res_ext["count"], 1)
+        self.assertEqual(res_ext["cards"][0]["source_type"], "external_ref")
+        self.assertEqual(res_ext["cards"][0]["trust"], "summary")
+        self.assertTrue(res_ext["cards"][0]["reviewed_at"])
+
+        res_miss = mcp_server.handle_tool_call(
+            "memory_search",
+            {"query": "RFC checklist", "source_type": "owner"},
+            vault_path=self.vault,
+            app_data_dir=self.data_dir,
+        )
+        self.assertEqual(res_miss["count"], 0)
+        read_res = mcp_server.handle_tool_call(
+            "memory_read",
+            {"card_id": cid},
+            vault_path=self.vault,
+            app_data_dir=self.data_dir,
+        )
+        self.assertEqual(read_res["source_type"], "external_ref")
+        stat = self.db.execute("SELECT recall_count FROM recall_stats WHERE card_id=?", (cid,)).fetchone()
+        self.assertGreaterEqual(stat["recall_count"], 2)
+        gap = self.db.execute("SELECT query_text FROM retrieval_gaps WHERE source='mcp_search'").fetchone()
+        self.assertEqual(gap["query_text"], "RFC checklist")
+
+    def test_health_audit_rest_endpoints_and_cli(self):
+        old_day = (date.today() - timedelta(days=120)).isoformat()
+        fresh_day = (date.today() - timedelta(days=5)).isoformat()
+
+        p_hot = self.call(
+            "createProposal",
+            scope="project/new:AcmeCore",
+            title="API rate limit rule",
+            body="Limit tenants to 100 req/s.",
+            effective_from=old_day,
+        )["id"]
+        hot_id = self.call("publish", ids=[p_hot])["cards"][0]["id"]
+        for _ in range(6):
+            ms.record_card_recalls([hot_id], db=self.db)
+
+        p_ref = self.call(
+            "createProposal",
+            scope="shared/domain",
+            title="External pricing guide",
+            body="Summary from external SaaS pricing article.",
+            effective_from=fresh_day,
+            source_type="external_ref",
+            trust="summary",
+        )["id"]
+        ref_id = self.call("publish", ids=[p_ref])["cards"][0]["id"]
+
+        p_dorm = self.call(
+            "createProposal",
+            scope="shared/methods",
+            title="Legacy deployment checklist",
+            body="Verify rollback snapshot before deploy.",
+            effective_from=old_day,
+            source_type="owner",
+            trust="verbatim",
+        )["id"]
+        dorm_id = self.call("publish", ids=[p_dorm])["cards"][0]["id"]
+
+        # Old preference card must NOT appear in dormant_cards
+        p_pref = self.call(
+            "createProposal",
+            scope="shared/preferences",
+            title="Direct tone",
+            body="Lead with conclusions.",
+            effective_from=old_day,
+        )["id"]
+        pref_id = self.call("publish", ids=[p_pref])["cards"][0]["id"]
+
+        for _ in range(3):
+            ms.record_retrieval_gap("enterprise refund approval threshold", scope_hint="project/acmecore", db=self.db)
+        ms.record_retrieval_gap("vendor security questionnaire template", db=self.db)
+
+        report = self.call("get_health", stale_days=90)
+        self.assertEqual(report["counts"]["frequent_gaps"], 2)
+        self.assertEqual(report["counts"]["hot_stale_cards"], 1)
+        self.assertEqual(report["counts"]["unverified_refs"], 1)
+        self.assertEqual(report["counts"]["dormant_cards"], 1)
+        self.assertEqual(report["frequent_gaps"][0]["miss_count"], 3)
+        self.assertEqual(report["hot_stale_cards"][0]["id"], hot_id)
+        self.assertEqual(report["unverified_refs"][0]["id"], ref_id)
+        self.assertEqual(report["dormant_cards"][0]["id"], dorm_id)
+        self.assertNotIn(pref_id, [c["id"] for c in report["dormant_cards"]])
+        self.assertIn("health", self.call("snapshot"))
+
+        # Test REST endpoints on web_server.py (GET /api/health, POST /api/health/gaps/dismiss, POST /api/cards/mark-reviewed)
+        ui = self.base / "health-ui"
+        ui.mkdir()
+        (ui / "app.js").write_text("console.log('ok');", encoding="utf-8")
+        (ui / "app.css").write_text("body{}", encoding="utf-8")
+        with patch.object(web_server, "_REPO_ROOT", self.base), patch.object(
+            web_server.ThreadingHTTPServer, "server_bind"
+        ), patch.object(web_server.ThreadingHTTPServer, "server_activate"):
+            server, token = web_server.create_server(vault_path=self.vault, data_dir=self.data_dir, ui_dir=ui)
+        self.addCleanup(server.server_close)
+        server.server_port = 8765
+
+        def raw_req(method: str, path: str, body: dict | None = None, *, tok: str | None = token, origin: str | None = None):
+            stream = io.BytesIO()
+            conn = Mock()
+            payload = json.dumps(body).encode("utf-8") if body is not None else b""
+            headers = [f"{method} {path} HTTP/1.0", "Host: localhost:8765", f"Content-Length: {len(payload)}"]
+            if tok is not None:
+                headers.append(f"X-MemoryS-Token: {tok}")
+            if origin is not None:
+                headers.append(f"Origin: {origin}")
+            conn.makefile.return_value = io.BytesIO(("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + payload)
+            conn.sendall.side_effect = stream.write
+            server.RequestHandlerClass(conn, ("127.0.0.1", 9000), server)
+            hdr, resp_body = stream.getvalue().split(b"\r\n\r\n", 1)
+            return int(hdr.split()[1]), json.loads(resp_body.decode("utf-8"))
+
+        top_gap_id = report["frequent_gaps"][0]["id"]
+        self.assertEqual(raw_req("GET", "/api/health", tok=None)[0], 403)
+        self.assertEqual(raw_req("GET", "/api/health", origin="http://evil.example:8765")[0], 403)
+        self.assertEqual(raw_req("POST", "/api/health/gaps/dismiss", {"id": top_gap_id}, tok=None)[0], 403)
+        self.assertEqual(raw_req("POST", "/api/cards/mark-reviewed", {"id": hot_id}, origin="http://evil.example:8765")[0], 403)
+
+        # Reject non-integer stale_days (bool / float / decimal string)
+        for bad_days in (True, False, 90.5, "90.5"):
+            with self.subTest(stale_days=bad_days), self.assertRaisesRegex(ValueError, "integer"):
+                self.call("get_health", stale_days=bad_days)
+
+        # Rollback card file bytes if Git commit fails during mark_card_reviewed
+        hot_path = mr.VaultReader(self.vault).cards[hot_id].path
+        hot_bytes_before = hot_path.read_bytes()
+        with patch.object(ms, "commit_vault_files", side_effect=OSError("commit rejected")):
+            with self.assertRaisesRegex(OSError, "commit rejected"):
+                self.call("mark_card_reviewed", id=hot_id)
+        self.assertEqual(hot_path.read_bytes(), hot_bytes_before)
+
+        status, hres = raw_req("GET", "/api/health?stale_days=90", origin="http://localhost:8765")
+        self.assertEqual(status, 200)
+        self.assertTrue(hres["ok"])
+        self.assertEqual(hres["data"]["counts"]["hot_stale_cards"], 1)
+
+        status, dres = raw_req("POST", "/api/health/gaps/dismiss", {"id": top_gap_id}, origin="http://localhost:8765")
+        self.assertEqual(status, 200)
+        self.assertEqual(dres["data"], {"id": top_gap_id, "status": "dismissed"})
+
+        status, rres = raw_req("POST", "/api/cards/mark-reviewed", {"id": hot_id}, origin="http://localhost:8765")
+        self.assertEqual(status, 200)
+        self.assertEqual(rres["data"]["reviewed_at"], date.today().isoformat())
+        self.assertEqual(mr.VaultReader(self.vault).cards[hot_id].reviewed_at, date.today().isoformat())
+        git_status = subprocess.run(
+            [ms.find_git(), "-C", str(self.vault), "status", "--porcelain"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(git_status, "")
+
+        # Verify CLI `mem health`, `mem search --source-type`, and `mem propose --source-type --trust`
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = memory_cli.main(["--vault", str(self.vault), "health", "--stale-days", "90", "--json"])
+        self.assertEqual(rc, 0)
+        cli_health = json.loads(buf.getvalue())
+        self.assertEqual(cli_health["counts"]["frequent_gaps"], 1)
+        self.assertEqual(cli_health["counts"]["hot_stale_cards"], 0)
+        self.assertEqual(cli_health["counts"]["unverified_refs"], 1)
+
+        buf_txt = io.StringIO()
+        with contextlib.redirect_stdout(buf_txt):
+            self.assertEqual(memory_cli.main(["--vault", str(self.vault), "health"]), 0)
+        self.assertIn("MemoryS Health Audit", buf_txt.getvalue())
+
+        buf_s = io.StringIO()
+        with contextlib.redirect_stdout(buf_s):
+            self.assertEqual(memory_cli.main(["--vault", str(self.vault), "search", "--source-type", "external_ref"]), 0)
+        self.assertEqual([c["id"] for c in json.loads(buf_s.getvalue())], [ref_id])
+
+        buf_p = io.StringIO()
+        with contextlib.redirect_stdout(buf_p):
+            rc_p = memory_cli.main([
+                "--vault", str(self.vault), "propose",
+                "--scope", "shared/domain", "--title", "CLI external ref",
+                "--body", "External reference summary.",
+                "--source-type", "external_ref", "--trust", "summary",
+            ])
+        self.assertEqual(rc_p, 0)
+        cli_prop = json.loads(buf_p.getvalue())
+        self.assertEqual(cli_prop["source_type"], "external_ref")
+        self.assertEqual(cli_prop["trust"], "summary")
 
 
 if __name__ == "__main__":

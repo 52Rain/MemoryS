@@ -21,7 +21,10 @@ try:
         ProjectInfo,
         VaultReader,
         _parse_date,
+        _tokenize,
         dump_frontmatter,
+        normalize_source_type,
+        normalize_trust,
         parse_frontmatter,
         subject_key,
         validate_project_id,
@@ -33,7 +36,10 @@ except ImportError:
         ProjectInfo,
         VaultReader,
         _parse_date,
+        _tokenize,
         dump_frontmatter,
+        normalize_source_type,
+        normalize_trust,
         parse_frontmatter,
         subject_key,
         validate_project_id,
@@ -88,6 +94,92 @@ FORBIDDEN_RECORD_PATTERN = re.compile(
 CLOSED_STATES = {"published", "ignored", "restricted", "已发布", "已忽略", "受限"}
 PENDING_STATES = {"pending", "待确认", "待审阅", "待修改", "待发布"}
 
+MAX_RETRIEVAL_GAP_QUERY_CHARS = 160
+MAX_RETRIEVAL_GAPS = 500
+DEFAULT_STALE_DAYS = 90
+HOT_STALE_MIN_RECALLS = 5
+
+_TRIVIAL_CHATTER = frozenset(
+    {
+        "hi", "hello", "hey", "yo", "sup", "thanks", "thank you", "thx", "ty",
+        "ok", "okay", "k", "yes", "no", "yep", "yup", "nope", "nah", "sure",
+        "got it", "cool", "great", "nice", "good", "awesome", "perfect",
+        "bye", "goodbye", "cya", "ping", "test", "testing", "continue",
+        "proceed", "go on", "go ahead", "go for it", "please continue",
+        "sounds good", "looks good", "lgtm", "done", "help", "status",
+        "hello there", "hi there", "good morning", "good afternoon",
+        "good evening", "good night",
+        "你好", "您好", "你好呀", "你好啊", "嗨", "哈喽", "早", "早安",
+        "早上好", "下午好", "晚上好", "晚安", "谢谢", "多谢", "感谢",
+        "谢谢你", "感谢你", "谢谢啦", "辛苦了", "好的", "好", "好啊", "好呀",
+        "好吧", "行", "行吧", "可以", "收到", "明白", "知道了", "了解",
+        "没问题", "继续", "开始", "开始吧", "继续吧", "试试", "测试",
+        "再见", "拜拜", "嗯", "嗯嗯", "哦", "喔", "啊", "哈哈", "哈哈哈",
+        "赞", "不错", "太好了", "就这样", "是的", "对", "对的", "不是",
+        "不用", "算了", "好的谢谢", "收到谢谢", "帮我看看", "看看",
+    }
+)
+
+
+def contains_sensitive_or_forbidden(text: str) -> bool:
+    """Return True if text matches any secret pattern or explicit opt-out directive."""
+    if not text:
+        return False
+    for pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            return True
+    return FORBIDDEN_RECORD_PATTERN.search(text) is not None
+
+
+def is_substantive_gap_query(query: str, *, source: str = "recall_hook") -> bool:
+    """Return True when a zero-hit query is safe and substantive enough to log as a retrieval gap."""
+    if not query or contains_sensitive_or_forbidden(query):
+        return False
+    cleaned = re.sub(r"\s+", " ", str(query)).strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("/") and len(cleaned.split()) <= 2:
+        return False
+    stripped = re.sub(
+        r"^[\s,，。？！?!~～.…:：;；/\\\-_\"'‘’“”()（）]+|[\s,，。？！?!~～.…:：;；/\\\-_\"'‘’“”()（）]+$",
+        "",
+        cleaned,
+    )
+    if not stripped:
+        return False
+    compact_cf = re.sub(r"[\s,，。？！?!~～.…]+", " ", stripped).strip().casefold()
+    nospace_cf = re.sub(r"[\s,，。？！?!~～.…]+", "", stripped).casefold()
+    if compact_cf in _TRIVIAL_CHATTER or nospace_cf in _TRIVIAL_CHATTER:
+        return False
+
+    tokens = _tokenize(stripped)
+    if not tokens:
+        return False
+
+    if source == "mcp_search":
+        return len(stripped) >= 3
+
+    cjk_chars = re.findall(r"[\u3400-\u9fff]", stripped)
+    if len(cjk_chars) >= 4:
+        return True
+    if len(cjk_chars) >= 2 and any(t.isascii() and len(t) >= 2 for t in tokens):
+        return True
+    if len(tokens) >= 2 and len(stripped) >= 6:
+        return True
+    if len(stripped) >= 8 and any(len(t) >= 5 for t in tokens):
+        return True
+    return False
+
+
+def _normalize_gap_hash_input(query: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (query or "")).strip()
+    stripped = re.sub(
+        r"^[\s,，。？！?!~～.…:：;；/\\\-_\"'‘’“”()（）]+|[\s,，。？！?!~～.…:：;；/\\\-_\"'‘’“”()（）]+$",
+        "",
+        cleaned,
+    )
+    return stripped.casefold()
+
 
 def normalize_state(raw: str) -> str:
     val = (raw or "").strip()
@@ -121,6 +213,34 @@ def validate_proposal_text(title: str, body: str, quote: str = "", *, scope: str
         )
 
 
+def ensure_telemetry_schema(db: sqlite3.Connection) -> sqlite3.Connection:
+    """Create lightweight telemetry tables in workspace.sqlite3 (never inside the Git Vault)."""
+    db.row_factory = sqlite3.Row
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS recall_stats(
+            card_id TEXT PRIMARY KEY,
+            recall_count INTEGER NOT NULL DEFAULT 0,
+            last_recalled_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS retrieval_gaps(
+            id TEXT PRIMARY KEY,
+            query_hash TEXT UNIQUE NOT NULL,
+            query_text TEXT NOT NULL,
+            scope_hint TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT '',
+            miss_count INTEGER NOT NULL DEFAULT 1,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open'
+        );
+        CREATE INDEX IF NOT EXISTS idx_retrieval_gaps_status_miss
+            ON retrieval_gaps(status, miss_count DESC, last_seen_at DESC);
+        """
+    )
+    return db
+
+
 def ensure_schema(db: sqlite3.Connection) -> sqlite3.Connection:
     """Apply non-destructive schema creation and additive migrations."""
     db.row_factory = sqlite3.Row
@@ -151,7 +271,9 @@ def ensure_schema(db: sqlite3.Connection) -> sqlite3.Connection:
             use_when TEXT DEFAULT '[]',
             created_at TEXT DEFAULT '',
             vault_path TEXT DEFAULT '',
-            dedup_key TEXT NOT NULL DEFAULT ''
+            dedup_key TEXT NOT NULL DEFAULT '',
+            source_type TEXT DEFAULT 'owner',
+            trust TEXT DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS capture_cursors(
             source_path TEXT PRIMARY KEY,
@@ -167,6 +289,7 @@ def ensure_schema(db: sqlite3.Connection) -> sqlite3.Connection:
         );
         """
     )
+    ensure_telemetry_schema(db)
     migrations = {
         "vault_path": "TEXT DEFAULT ''",
         "scope": "TEXT DEFAULT ''",
@@ -175,6 +298,8 @@ def ensure_schema(db: sqlite3.Connection) -> sqlite3.Connection:
         "use_when": "TEXT DEFAULT '[]'",
         "created_at": "TEXT DEFAULT ''",
         "dedup_key": "TEXT NOT NULL DEFAULT ''",
+        "source_type": "TEXT DEFAULT 'owner'",
+        "trust": "TEXT DEFAULT ''",
     }
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -202,6 +327,334 @@ def connect_db_file(db_path: Path) -> sqlite3.Connection:
 def connect_db(data_dir: Path | None = None) -> sqlite3.Connection:
     base = data_dir or app_data_dir()
     return connect_db_file(base / "workspace.sqlite3")
+
+
+def _open_telemetry_db(data_dir: Path | None = None, *, timeout: float = 0.03) -> sqlite3.Connection:
+    base = Path(data_dir or app_data_dir()).expanduser().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+    db = sqlite3.connect(base / "workspace.sqlite3", timeout=timeout)
+    return ensure_telemetry_schema(db)
+
+
+def record_card_recalls(
+    card_ids: list[str] | set[str] | tuple[str, ...],
+    data_dir: Path | None = None,
+    *,
+    db: sqlite3.Connection | None = None,
+    timeout: float = 0.03,
+    best_effort: bool = False,
+) -> int:
+    """Increment recall counters for one or more cards in workspace.sqlite3."""
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for cid in card_ids:
+        clean = str(cid or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            unique_ids.append(clean)
+    if not unique_ids:
+        return 0
+
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    own_conn = db is None
+    conn: sqlite3.Connection | None = db
+    try:
+        if own_conn:
+            conn = _open_telemetry_db(data_dir, timeout=timeout)
+        else:
+            assert conn is not None
+            ensure_telemetry_schema(conn)
+        with conn:
+            conn.executemany(
+                """
+                INSERT INTO recall_stats(card_id, recall_count, last_recalled_at)
+                VALUES (?, 1, ?)
+                ON CONFLICT(card_id) DO UPDATE SET
+                    recall_count = recall_count + 1,
+                    last_recalled_at = excluded.last_recalled_at
+                """,
+                [(cid, now_iso) for cid in unique_ids],
+            )
+        return len(unique_ids)
+    except Exception:
+        if best_effort:
+            return 0
+        raise
+    finally:
+        if own_conn and conn is not None:
+            conn.close()
+
+
+def record_retrieval_gap(
+    query_text: str,
+    *,
+    scope_hint: str = "",
+    source: str = "recall_hook",
+    data_dir: Path | None = None,
+    db: sqlite3.Connection | None = None,
+    timeout: float = 0.03,
+    max_rows: int = MAX_RETRIEVAL_GAPS,
+    best_effort: bool = False,
+) -> bool:
+    """Record a substantive, privacy-checked zero-hit query in workspace.sqlite3."""
+    raw_query = str(query_text or "")
+    # Hard privacy guard BEFORE truncation, hashing, or DB access.
+    if contains_sensitive_or_forbidden(raw_query):
+        return False
+    if not is_substantive_gap_query(raw_query, source=source):
+        return False
+
+    clean_query = re.sub(r"\s+", " ", raw_query).strip()
+    truncated = clean_query[:MAX_RETRIEVAL_GAP_QUERY_CHARS].rstrip()
+    if not truncated or contains_sensitive_or_forbidden(truncated):
+        return False
+
+    clean_scope = re.sub(r"\s+", " ", str(scope_hint or "")).strip()[:120]
+    if clean_scope and contains_sensitive_or_forbidden(clean_scope):
+        clean_scope = ""
+    clean_source = re.sub(r"\s+", " ", str(source or "recall_hook")).strip()[:40]
+
+    hash_input = _normalize_gap_hash_input(truncated)
+    if not hash_input:
+        return False
+    qhash = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()[:24]
+    gap_id = "gap-" + qhash[:16]
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    cap = max(1, int(max_rows))
+
+    own_conn = db is None
+    conn: sqlite3.Connection | None = db
+    try:
+        if own_conn:
+            conn = _open_telemetry_db(data_dir, timeout=timeout)
+        else:
+            assert conn is not None
+            ensure_telemetry_schema(conn)
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO retrieval_gaps(
+                    id, query_hash, query_text, scope_hint, source,
+                    miss_count, first_seen_at, last_seen_at, status
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'open')
+                ON CONFLICT(query_hash) DO UPDATE SET
+                    miss_count = retrieval_gaps.miss_count + 1,
+                    last_seen_at = excluded.last_seen_at,
+                    scope_hint = CASE
+                        WHEN excluded.scope_hint != '' THEN excluded.scope_hint
+                        ELSE retrieval_gaps.scope_hint
+                    END,
+                    source = CASE
+                        WHEN excluded.source != '' THEN excluded.source
+                        ELSE retrieval_gaps.source
+                    END
+                """,
+                (gap_id, qhash, truncated, clean_scope, clean_source, now_iso, now_iso),
+            )
+            count_row = conn.execute("SELECT COUNT(*) FROM retrieval_gaps").fetchone()
+            if count_row and int(count_row[0]) > cap:
+                conn.execute(
+                    """
+                    DELETE FROM retrieval_gaps
+                    WHERE id NOT IN (
+                        SELECT id FROM retrieval_gaps
+                        ORDER BY (status = 'open') DESC, miss_count DESC, last_seen_at DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (cap,),
+                )
+        return True
+    except Exception:
+        if best_effort:
+            return False
+        raise
+    finally:
+        if own_conn and conn is not None:
+            conn.close()
+
+
+def dismiss_retrieval_gap(db: sqlite3.Connection, gap_id: str) -> dict:
+    """Mark an open retrieval gap as dismissed in workspace.sqlite3."""
+    ensure_telemetry_schema(db)
+    gid = (gap_id or "").strip()
+    if not gid:
+        raise ValueError("Gap ID is required.")
+    row = db.execute("SELECT id, status FROM retrieval_gaps WHERE id=?", (gid,)).fetchone()
+    if not row:
+        raise ValueError(f"Retrieval gap not found: {gid}")
+    with db:
+        db.execute("UPDATE retrieval_gaps SET status='dismissed' WHERE id=?", (gid,))
+    return {"id": gid, "status": "dismissed"}
+
+
+def build_health_report(
+    db: sqlite3.Connection | None,
+    vault_path: str | Path | None,
+    *,
+    stale_days: int = DEFAULT_STALE_DAYS,
+    today: date | None = None,
+    reader: VaultReader | None = None,
+    hot_min_recalls: int = HOT_STALE_MIN_RECALLS,
+) -> dict:
+    """Compute lightweight memory health signals from the Git Vault and workspace.sqlite3 telemetry."""
+    if isinstance(stale_days, (bool, float)):
+        raise ValueError("stale_days must be an integer.")
+    try:
+        stale_threshold = int(stale_days)
+    except (TypeError, ValueError):
+        raise ValueError("stale_days must be an integer.") from None
+    if stale_threshold < 1 or stale_threshold > 3650:
+        raise ValueError("stale_days must be between 1 and 3650.")
+
+    ref_day = today or date.today()
+    vault_reader = reader or VaultReader(resolve_vault(vault_path))
+
+    recall_map: dict[str, tuple[int, str]] = {}
+    frequent_gaps: list[dict] = []
+    if db is not None:
+        try:
+            for row in db.execute(
+                "SELECT card_id, recall_count, last_recalled_at FROM recall_stats"
+            ).fetchall():
+                recall_map[str(row[0])] = (int(row[1] or 0), str(row[2] or ""))
+        except sqlite3.OperationalError:
+            pass
+
+        try:
+            gap_rows = db.execute(
+                """
+                SELECT id, query_hash, query_text, scope_hint, source,
+                       miss_count, first_seen_at, last_seen_at, status
+                FROM retrieval_gaps
+                WHERE status = 'open'
+                ORDER BY miss_count DESC, last_seen_at DESC, id ASC
+                LIMIT 100
+                """
+            ).fetchall()
+            for row in gap_rows:
+                frequent_gaps.append(
+                    {
+                        "id": str(row[0]),
+                        "query_hash": str(row[1]),
+                        "query_text": str(row[2]),
+                        "scope_hint": str(row[3] or ""),
+                        "source": str(row[4] or ""),
+                        "miss_count": int(row[5] or 0),
+                        "first_seen_at": str(row[6] or ""),
+                        "last_seen_at": str(row[7] or ""),
+                        "status": str(row[8] or "open"),
+                    }
+                )
+        except sqlite3.OperationalError:
+            pass
+
+    hot_stale_cards: list[dict] = []
+    unverified_refs: list[dict] = []
+    dormant_cards: list[dict] = []
+
+    for card in vault_reader.cards.values():
+        if card.status != "active":
+            continue
+        recall_count, last_recalled_at = recall_map.get(card.card_id, (0, ""))
+        reviewed_str = card.reviewed_at
+        reviewed_day = _parse_date(reviewed_str)
+        age_days = (ref_day - reviewed_day).days if reviewed_day is not None else None
+        scope_label = vault_reader.scope_label(card.scope)
+
+        if recall_count >= hot_min_recalls and age_days is not None and age_days > stale_threshold:
+            hot_stale_cards.append(
+                {
+                    "id": card.card_id,
+                    "title": card.summary,
+                    "scope": card.scope,
+                    "scope_label": scope_label,
+                    "source_type": card.source_type,
+                    "trust": card.trust,
+                    "effective_from": card.effective_from,
+                    "reviewed_at": reviewed_str,
+                    "age_days": age_days,
+                    "recall_count": recall_count,
+                    "last_recalled_at": last_recalled_at,
+                }
+            )
+
+        if card.scope in {"shared/domain", "shared/methods"} and (
+            card.source_type == "external_ref" or card.trust == "summary"
+        ):
+            unverified_refs.append(
+                {
+                    "id": card.card_id,
+                    "title": card.summary,
+                    "scope": card.scope,
+                    "scope_label": scope_label,
+                    "source_type": card.source_type,
+                    "trust": card.trust,
+                    "effective_from": card.effective_from,
+                    "reviewed_at": reviewed_str,
+                    "recall_count": recall_count,
+                }
+            )
+
+        if (
+            card.scope != "shared/preferences"
+            and card.kind != "preference"
+            and recall_count == 0
+            and age_days is not None
+            and age_days > stale_threshold
+        ):
+            dormant_cards.append(
+                {
+                    "id": card.card_id,
+                    "title": card.summary,
+                    "scope": card.scope,
+                    "scope_label": scope_label,
+                    "source_type": card.source_type,
+                    "trust": card.trust,
+                    "effective_from": card.effective_from,
+                    "reviewed_at": reviewed_str,
+                    "age_days": age_days,
+                    "recall_count": 0,
+                }
+            )
+
+    hot_stale_cards.sort(key=lambda item: (-item["recall_count"], -item["age_days"], item["id"]))
+    unverified_refs.sort(
+        key=lambda item: (
+            0 if item["source_type"] == "external_ref" else 1,
+            -item["recall_count"],
+            item["id"],
+        )
+    )
+    dormant_cards.sort(key=lambda item: (-item["age_days"], item["id"]))
+
+    counts = {
+        "frequent_gaps": len(frequent_gaps),
+        "hot_stale_cards": len(hot_stale_cards),
+        "unverified_refs": len(unverified_refs),
+        "dormant_cards": len(dormant_cards),
+        "total_actionable": (
+            len(frequent_gaps)
+            + len(hot_stale_cards)
+            + len(unverified_refs)
+            + len(dormant_cards)
+        ),
+    }
+
+    return {
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "stale_days": stale_threshold,
+        "counts": counts,
+        "frequent_gaps": frequent_gaps,
+        "hot_stale_cards": hot_stale_cards,
+        "unverified_refs": unverified_refs,
+        "dormant_cards": dormant_cards,
+    }
 
 
 def get_capture_cursor(db: sqlite3.Connection, source_path: str) -> dict | None:
@@ -606,6 +1059,8 @@ def create_proposal(
     path: str = "",
     offset: int = 0,
     dedup_key: str = "",
+    source_type: str = "",
+    trust: str = "",
 ) -> dict:
     """Create a pending proposal in workspace.sqlite3."""
     clean_title = (title or "").strip()
@@ -614,6 +1069,9 @@ def create_proposal(
     eff_date = (effective_from or "").strip() or date.today().isoformat()
     if _parse_date(eff_date) is None:
         raise ValueError(f"Invalid effective_from date, expected YYYY-MM-DD: {eff_date}")
+
+    norm_source_type = normalize_source_type(source_type, default="owner", strict=True)
+    norm_trust = normalize_trust(trust, source_type=norm_source_type, default=None, strict=True)
 
     reader = VaultReader(resolve_vault(vault_path, read_fallback=False))
     norm_scope, kind, project_label = normalize_scope(scope, reader)
@@ -647,8 +1105,9 @@ def create_proposal(
             """
             INSERT INTO proposals(
                 id, project, path, client, offset, quote, body, date, state,
-                opinion, reviewer, target, base, title, scope, kind, effective_from, use_when, created_at, vault_path, dedup_key
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                opinion, reviewer, target, base, title, scope, kind, effective_from, use_when,
+                created_at, vault_path, dedup_key, source_type, trust
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 pid,
@@ -672,6 +1131,8 @@ def create_proposal(
                 now_iso,
                 str(reader.vault),
                 clean_dedup,
+                norm_source_type,
+                norm_trust,
             ),
         )
     return {
@@ -684,6 +1145,8 @@ def create_proposal(
         "target": target_id,
         "state": "pending",
         "client": clean_client,
+        "source_type": norm_source_type,
+        "trust": norm_trust,
     }
 
 
@@ -708,15 +1171,39 @@ def edit_proposal(
     supersedes: str = "",
     quote: str = "",
     use_when: list[str] | str | None = None,
+    source_type: str | None = None,
+    trust: str | None = None,
 ) -> dict:
     """Update a pending proposal in workspace.sqlite3."""
     row = pending_proposal(db, proposal_id, vault_path)
+    row_dict = dict(row)
     clean_title = (title or "").strip()
     clean_body = (body or "").strip()
     clean_quote = (quote or "").strip()
     eff_date = (effective_from or "").strip() or row["effective_from"] or date.today().isoformat()
     if _parse_date(eff_date) is None:
         raise ValueError(f"Invalid effective_from date, expected YYYY-MM-DD: {eff_date}")
+
+    existing_source_type = normalize_source_type(
+        row_dict.get("source_type"), default="owner", strict=False
+    )
+    if source_type is None:
+        norm_source_type = existing_source_type
+    else:
+        norm_source_type = normalize_source_type(source_type, default="owner", strict=True)
+
+    existing_trust = normalize_trust(
+        row_dict.get("trust"), source_type=existing_source_type, default="", strict=False
+    )
+    if trust is None:
+        if norm_source_type == "external_ref" and not existing_trust:
+            norm_trust = "summary"
+        else:
+            norm_trust = existing_trust
+    else:
+        norm_trust = normalize_trust(
+            trust, source_type=norm_source_type, default=None, strict=True
+        )
 
     reader = VaultReader(resolve_vault(vault_path, read_fallback=False))
     norm_scope, kind, project_label = normalize_scope(scope, reader)
@@ -742,7 +1229,8 @@ def edit_proposal(
             """
             UPDATE proposals
             SET project=?, title=?, body=?, quote=?, target=?, base=?, scope=?, kind=?,
-                effective_from=?, date=?, use_when=?, state='pending', opinion='', reviewer=''
+                effective_from=?, date=?, use_when=?, source_type=?, trust=?,
+                state='pending', opinion='', reviewer=''
             WHERE id=?
             """,
             (
@@ -757,10 +1245,17 @@ def edit_proposal(
                 eff_date,
                 eff_date,
                 json.dumps(triggers, ensure_ascii=False),
+                norm_source_type,
+                norm_trust,
                 proposal_id,
             ),
         )
-    return {"id": proposal_id, "state": "pending"}
+    return {
+        "id": proposal_id,
+        "state": "pending",
+        "source_type": norm_source_type,
+        "trust": norm_trust,
+    }
 
 
 def ignore_proposal(db: sqlite3.Connection, proposal_id: str, vault_path: str | Path | None = None) -> None:
@@ -796,6 +1291,12 @@ def list_proposals(db: sqlite3.Connection, reader: VaultReader) -> list[dict]:
         item["title"] = item.get("title") or item["body"][:40]
         item["source"] = item.get("client") or "Manual"
         item["state"] = normalize_state(item.get("state", "pending"))
+        item["source_type"] = normalize_source_type(
+            item.get("source_type"), default="owner", strict=False
+        )
+        item["trust"] = normalize_trust(
+            item.get("trust"), source_type=item["source_type"], default="", strict=False
+        )
         out.append(item)
     return out
 
@@ -1015,12 +1516,21 @@ def publish_proposals(
             )
             source_refs.append(f"event:{event_id}")
 
+        prop_source_type = normalize_source_type(
+            p.get("source_type"), default="owner", strict=False
+        )
+        prop_trust = normalize_trust(
+            p.get("trust"), source_type=prop_source_type, default=None, strict=False
+        )
+
         card_meta: dict = {
             "id": new_id,
             "kind": kind,
             "scope": norm_scope,
             "status": "active",
             "basis": "owner_confirmed",
+            "source_type": prop_source_type,
+            "trust": prop_trust,
             "summary": title,
             "use_when": triggers,
             "effective_from": eff_from,
@@ -1043,7 +1553,16 @@ def publish_proposals(
             raise ValueError(f"Card file already exists: {card_path}")
         planned[card_path] = dump_frontmatter(card_meta, body)
 
-        published_cards.append({"id": new_id, "summary": title, "scope": norm_scope, "proposal_id": p["id"]})
+        published_cards.append(
+            {
+                "id": new_id,
+                "summary": title,
+                "scope": norm_scope,
+                "proposal_id": p["id"],
+                "source_type": prop_source_type,
+                "trust": prop_trust,
+            }
+        )
 
     if new_project_created:
         index_path = vault_child(vault, _vault_index_file(vault))
@@ -1107,6 +1626,40 @@ def archive_card(vault_path: str | Path | None, card_id: str) -> dict:
         vault, [card.path], f"memorys: archive {card.summary} ({card.card_id})"
     )
     return {"id": card.card_id, "status": "archived", "revision": commit_hash[:10]}
+
+
+def mark_card_reviewed(
+    vault_path: str | Path | None,
+    card_id: str,
+    reviewed_at: str = "",
+) -> dict:
+    """Update a card's reviewed_at frontmatter date (default today) and commit to Git."""
+    review_day = (reviewed_at or "").strip() or date.today().isoformat()
+    if _parse_date(review_day) is None:
+        raise ValueError(f"Invalid reviewed_at date, expected YYYY-MM-DD: {review_day}")
+    vault = resolve_vault(vault_path, read_fallback=False)
+    reader = VaultReader(vault)
+    card = reader.cards.get((card_id or "").strip())
+    if not card:
+        raise ValueError(f"Memory card not found: {card_id}")
+    meta = dict(card.meta)
+    meta["reviewed_at"] = review_day
+    card_file = vault_child(vault, card.path)
+    original_bytes = card_file.read_bytes()
+    try:
+        card_file.write_text(dump_frontmatter(meta, card.body), encoding="utf-8")
+        commit_hash = commit_vault_files(
+            vault, [card_file], f"memorys: mark reviewed {card.summary} ({card.card_id})"
+        )
+    except BaseException:
+        if not card_file.exists() or card_file.read_bytes() != original_bytes:
+            card_file.write_bytes(original_bytes)
+        raise
+    return {
+        "id": card.card_id,
+        "reviewed_at": review_day,
+        "revision": commit_hash[:10],
+    }
 
 
 def update_project_meta(

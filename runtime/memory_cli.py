@@ -253,6 +253,61 @@ def _format_capture_report(res: dict, *, l1_only: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _format_health_report(report: dict) -> str:
+    counts = report.get("counts") or {}
+    stale_days = report.get("stale_days", 90)
+    lines = [
+        f"MemoryS Health Audit (stale threshold: >{stale_days}d)",
+        (
+            f"- Summary: {counts.get('frequent_gaps', 0)} retrieval gaps, "
+            f"{counts.get('hot_stale_cards', 0)} hot-but-stale, "
+            f"{counts.get('unverified_refs', 0)} unverified refs/summaries, "
+            f"{counts.get('dormant_cards', 0)} dormant"
+        ),
+    ]
+    if not counts.get("total_actionable", 0):
+        lines.append("- Status: All healthy — no actionable items.")
+        return "\n".join(lines)
+
+    gaps = report.get("frequent_gaps") or []
+    if gaps:
+        lines.append("")
+        lines.append(f"Retrieval Gaps ({len(gaps)}):")
+        for g in gaps[:10]:
+            scope_part = f" [{g['scope_hint']}]" if g.get("scope_hint") else ""
+            lines.append(
+                f"  - ({g.get('miss_count', 1)}x) {g.get('query_text', '')}{scope_part}  [id={g.get('id', '')}]"
+            )
+
+    hot_stale = report.get("hot_stale_cards") or []
+    if hot_stale:
+        lines.append("")
+        lines.append(f"Hot-but-Stale Cards ({len(hot_stale)}):")
+        for c in hot_stale[:10]:
+            lines.append(
+                f"  - [{c['id']}] {c['title']} ({c['scope_label']}, recalls={c['recall_count']}, reviewed_at={c['reviewed_at']}, age={c['age_days']}d)"
+            )
+
+    unverified = report.get("unverified_refs") or []
+    if unverified:
+        lines.append("")
+        lines.append(f"Unverified External Refs / Summaries ({len(unverified)}):")
+        for c in unverified[:10]:
+            tags = ", ".join(p for p in (c.get("source_type"), c.get("trust")) if p)
+            lines.append(f"  - [{c['id']}] {c['title']} ({c['scope_label']}, {tags})")
+
+    dormant = report.get("dormant_cards") or []
+    if dormant:
+        lines.append("")
+        lines.append(f"Dormant Cards ({len(dormant)}):")
+        for c in dormant[:10]:
+            lines.append(
+                f"  - [{c['id']}] {c['title']} ({c['scope_label']}, reviewed_at={c['reviewed_at']}, age={c['age_days']}d)"
+            )
+
+    return "\n".join(lines)
+
+
 def _backup_if_exists(path: Path) -> None:
     if path.is_file():
         backup = path.with_suffix(path.suffix + ".bak")
@@ -456,6 +511,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="Show active vault path, card counts, and pending proposals")
 
+    p_health = sub.add_parser("health", help="Run lightweight memory health audit (gaps, stale cards, unverified refs, dormant cards)")
+    p_health.add_argument("--stale-days", dest="stale_days", type=int, default=90, help="Staleness threshold in days (default: 90)")
+    p_health.add_argument("--json", action="store_true", dest="as_json", help="Print JSON health report")
+
     p_ctx = sub.add_parser("context", help="Load project handoff and active memories for a task")
     p_ctx.add_argument("--project", default="")
     p_ctx.add_argument("--task", default="")
@@ -465,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     p_search.add_argument("--project", default="")
     p_search.add_argument("--scope", default="")
     p_search.add_argument("--as-of", dest="as_of", default="")
+    p_search.add_argument("--source-type", dest="source_type", choices=["owner", "external_ref"], default="")
     p_search.add_argument("--include-history", action="store_true")
     p_search.add_argument("query", nargs="*")
 
@@ -484,6 +544,8 @@ def main(argv: list[str] | None = None) -> int:
     p_propose.add_argument("--supersedes", default="")
     p_propose.add_argument("--quote", default="")
     p_propose.add_argument("--use-when", dest="use_when", default="")
+    p_propose.add_argument("--source-type", dest="source_type", choices=["owner", "external_ref"], default="")
+    p_propose.add_argument("--trust", choices=["verbatim", "summary"], default="")
     p_propose.add_argument("--client", default="CLI")
 
     args = parser.parse_args(argv)
@@ -500,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         print("  2. Open review UI:      mem ui")
         return 0
 
-    vault = resolve_vault(args.vault or None, read_fallback=args.command in {"status", "search", "context", "read", "trace"})
+    vault = resolve_vault(args.vault or None, read_fallback=args.command in {"status", "health", "search", "context", "read", "trace"})
 
     if args.command == "connect":
         return _connect_client(args.client, vault, apply=args.apply)
@@ -569,6 +631,28 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "health":
+        data_dir = app_data_dir()
+        db_file = data_dir / "workspace.sqlite3"
+        conn = None
+        if db_file.is_file():
+            try:
+                conn = sqlite3.connect(
+                    f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=5
+                )
+            except sqlite3.Error:
+                conn = None
+        try:
+            report = store.build_health_report(conn, vault, stale_days=args.stale_days)
+        finally:
+            if conn is not None:
+                conn.close()
+        if args.as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(_format_health_report(report))
+        return 0
+
     if args.command == "context":
         reader = VaultReader(vault)
         info = reader.resolve_project(args.project) if args.project else None
@@ -591,6 +675,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             as_of=args.as_of or None,
             include_history=args.include_history,
+            source_type=args.source_type,
         )
         print(json.dumps(items, ensure_ascii=False, indent=2))
         return 0
@@ -621,6 +706,8 @@ def main(argv: list[str] | None = None) -> int:
                 quote=args.quote,
                 use_when=args.use_when,
                 client=args.client,
+                source_type=args.source_type,
+                trust=args.trust,
             )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0

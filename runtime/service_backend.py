@@ -193,12 +193,14 @@ def snapshot(db: sqlite3.Connection, vault: Path | None = None) -> dict:
     vault_data = load_vault_snapshot(target_vault)
     reader = VaultReader(target_vault)
     proposals = store.list_proposals(db, reader)
+    health = store.build_health_report(db, target_vault, reader=reader)
     return {
         "vault_path": vault_data["vault_path"],
         "cards": vault_data["cards"],
         "projects": vault_data["projects"],
         "stats": vault_data["stats"],
         "proposals": proposals,
+        "health": health,
         "integrations": client_integration_status(HOME),
         "captureStatus": load_capture_status(_db_file_path(db), target_vault),
         "config": _saved_model_config(db),
@@ -218,6 +220,8 @@ def _review_messages(vault: Path, p: dict, lang: str) -> list[dict]:
             "id": card.card_id,
             "summary": card.summary,
             "effective_from": card.effective_from,
+            "source_type": card.source_type,
+            "trust": card.trust,
             "body": card.body,
         }
         for card in reader.cards.values()
@@ -230,6 +234,8 @@ def _review_messages(vault: Path, p: dict, lang: str) -> list[dict]:
             "title": p.get("title") or p["body"][:40],
             "body": p["body"],
             "effective_from": p.get("effective_from") or p.get("date"),
+            "source_type": p.get("source_type") or "owner",
+            "trust": p.get("trust") or "",
             "supersedes": p.get("target") or None,
             "quote": p.get("quote") or "",
         },
@@ -335,6 +341,8 @@ def dispatch(
             quote=a.get("quote", ""),
             use_when=a.get("use_when", []),
             client=a.get("client", "MemoryS UI"),
+            source_type=a.get("source_type", ""),
+            trust=a.get("trust", ""),
         )
     if action in {"edit", "editProposal"}:
         return store.edit_proposal(
@@ -348,6 +356,8 @@ def dispatch(
             supersedes=a.get("target", "") or a.get("supersedes", ""),
             quote=a.get("quote", ""),
             use_when=a.get("use_when", []),
+            source_type=a.get("source_type") if "source_type" in a else None,
+            trust=a.get("trust") if "trust" in a else None,
         )
     if action in {"ignore", "ignoreProposal"}:
         store.ignore_proposal(db, a["id"], target_vault)
@@ -360,6 +370,18 @@ def dispatch(
         return store.publish_proposals(db, target_vault, a.get("ids", []))
     if action == "archiveCard":
         return store.archive_card(target_vault, a["id"])
+    if action in {"get_health", "getHealth"}:
+        stale_days = a.get("stale_days", store.DEFAULT_STALE_DAYS)
+        if stale_days is None or str(stale_days).strip() == "":
+            stale_days = store.DEFAULT_STALE_DAYS
+        return store.build_health_report(db, target_vault, stale_days=stale_days)
+    if action in {"dismiss_gap", "dismissGap"}:
+        gap_id = str(a.get("id") or a.get("gap_id") or "").strip()
+        return store.dismiss_retrieval_gap(db, gap_id)
+    if action in {"mark_card_reviewed", "markCardReviewed"}:
+        card_id = str(a.get("id") or a.get("card_id") or "").strip()
+        reviewed_at = str(a.get("reviewed_at") or "").strip()
+        return store.mark_card_reviewed(target_vault, card_id, reviewed_at=reviewed_at)
     if action == "saveProjectMeta":
         paths_arg = a["paths"] if "paths" in a and a["paths"] is not None else None
         return store.update_project_meta(

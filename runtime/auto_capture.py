@@ -22,10 +22,26 @@ import urllib.request
 from urllib.parse import urlsplit
 
 if __package__:
-    from .memory_reader import SCOPE_LABELS, VaultReader, _norm_token, _parse_date, _tokenize
+    from .memory_reader import (
+        SCOPE_LABELS,
+        VaultReader,
+        _norm_token,
+        _parse_date,
+        _tokenize,
+        normalize_source_type,
+        normalize_trust,
+    )
     from . import memory_store as store
 else:  # Flat service directory in the native app bundle
-    from memory_reader import SCOPE_LABELS, VaultReader, _norm_token, _parse_date, _tokenize
+    from memory_reader import (
+        SCOPE_LABELS,
+        VaultReader,
+        _norm_token,
+        _parse_date,
+        _tokenize,
+        normalize_source_type,
+        normalize_trust,
+    )
     import memory_store as store
 
 
@@ -237,6 +253,61 @@ _CODEX_SKIP_PREFIXES = (
 
 _DEDUP_STRIP_RE = re.compile(r"[\s\-_—·.,，。:：;；!?！？()（）\[\]【】\"'“”‘’`]+")
 _DEDUP_PREFIX_RE = re.compile(r"^(?:rule|convention|preference|standard|note|规则|规范|约定|原则|偏好|口径|标准|注意)[：:\s]*", re.IGNORECASE)
+
+_EXTERNAL_REF_PATTERN = re.compile(
+    r"https?://|"
+    r"\b(?:external\s+ref(?:erence)?|third[- ]party|blog\s*post|blog|article|whitepaper|"
+    r"official\s+docs?|documentation|according\s+to|best\s+practices?\s+from|"
+    r"summar(?:y|ized)\s+(?:of|from)|excerpt\s+from|paper|tutorial|handbook|reference\s+guide)\b|"
+    r"文章|博客|公众号|参考资料|外部参考|第三方|官方文档|白皮书|论文|研报|教程|摘录|原文|"
+    r"总结自|最佳实践参考|业界经验|看到一篇|分享一篇|转载|外部文档|参考文章",
+    re.IGNORECASE,
+)
+
+_OWNER_ADOPTION_PATTERN = re.compile(
+    r"\b(?:from\s+now\s+on|going\s+forward|always\s+use|never\s+use|we\s+must|we\s+will|"
+    r"our\s+(?:rule|standard|convention|policy)|adopt\s+this)\b|"
+    r"以后|从现在起|今后|往后|统一按|我们规定|默认采用|固定为|必须按|一律|改用|不再使用",
+    re.IGNORECASE,
+)
+
+
+def _classify_candidate_provenance(
+    cand: dict,
+    resolved_scope: str,
+    title: str,
+    body: str,
+    quote: str,
+    user_text: str,
+    assistant_text: str,
+    dialogue_text: str,
+) -> tuple[str, str]:
+    """Deterministically tag external articles, third-party refs, and AI summaries."""
+    raw_st = normalize_source_type(cand.get("source_type"), default="owner", strict=False)
+    raw_tr = normalize_trust(cand.get("trust"), source_type=raw_st, default="", strict=False)
+
+    quote_in_user = _is_quote_grounded(quote, user_text)
+    quote_in_assistant = _is_quote_grounded(quote, assistant_text)
+    assistant_only_quote = quote_in_assistant and not quote_in_user
+
+    cand_text = f"{title}\n{body}\n{quote}"
+    cand_has_ext = bool(_EXTERNAL_REF_PATTERN.search(cand_text))
+    dialogue_has_ext = bool(_EXTERNAL_REF_PATTERN.search(dialogue_text))
+    user_explicit_adopt = bool(quote_in_user and _OWNER_ADOPTION_PATTERN.search(quote))
+
+    if raw_st == "external_ref" or cand_has_ext:
+        return "external_ref", "summary"
+
+    if assistant_only_quote:
+        if resolved_scope in {"shared/domain", "shared/methods"} or dialogue_has_ext:
+            return "external_ref", "summary"
+        return raw_st, "summary"
+
+    if resolved_scope in {"shared/domain", "shared/methods"} and dialogue_has_ext and not user_explicit_adopt:
+        return "external_ref", "summary"
+
+    final_trust = raw_tr or ("summary" if raw_st == "external_ref" else "verbatim")
+    return raw_st, final_trust
 
 
 @dataclass
@@ -1241,10 +1312,15 @@ def _build_l2_messages(
         "4. Verifiable quote: quote MUST be a verbatim excerpt copied from the conversation (do not paraphrase or fabricate).\n"
         "5. Write title, body, and use_when in the same language as the conversation.\n"
         f"6. Output at most {max_proposals} candidates; if nothing qualifies, return {{\"candidates\": []}}.\n"
-        "7. Output strictly valid JSON with no extra prose. Schema:\n"
+        "7. Distinguish owner rules from external references & summaries:\n"
+        '   - Set "source_type": "owner" ONLY when the user explicitly confirms or decides a binding personal/team/project rule.\n'
+        '   - Set "source_type": "external_ref" and "trust": "summary" whenever the material comes from an external article, blog, third-party docs, pasted webpage/paper, or an AI-generated summary (especially in shared/domain and shared/methods). Never silently promote external references or summaries into binding owner verbatim rules.\n'
+        '   - Set "trust": "verbatim" only when directly confirmed by the user; otherwise "summary".\n'
+        "8. Output strictly valid JSON with no extra prose. Schema:\n"
         '{"candidates": [{"scope": "shared/preferences|shared/methods|shared/domain|project/<id>", '
         '"title": "Concise 1-80 char title", "body": "Clear complete rule body", '
         f'"effective_from": "{today_str}", "supersedes": "", '
+        '"source_type": "owner|external_ref", "trust": "verbatim|summary", '
         '"quote": "Verbatim quote from dialogue", "use_when": ["keyword1", "keyword2"], "confidence": 0.85}]}'
     )
 
@@ -1652,6 +1728,9 @@ def run_capture(
             llm_success_calls += 1
             raw_candidates = _extract_json_candidates(reply_text)
             session_accepted = 0
+            assistant_combined = "\n".join(
+                t.text for t in sanitized_turns if t.role == "assistant"
+            )
 
             for cand in raw_candidates:
                 if session_accepted >= per_session_limit:
@@ -1691,6 +1770,16 @@ def run_capture(
                 )
 
                 eff_date = raw_eff if _parse_date(raw_eff) is not None else date.today().isoformat()
+                cand_source_type, cand_trust = _classify_candidate_provenance(
+                    cand,
+                    resolved_scope,
+                    title,
+                    body,
+                    quote,
+                    user_combined,
+                    assistant_combined,
+                    dialogue_text,
+                )
 
                 supersedes = ""
                 if raw_supersedes:
@@ -1729,6 +1818,8 @@ def run_capture(
                             "title": title,
                             "confidence": round(confidence, 3),
                             "quote": quote,
+                            "source_type": cand_source_type,
+                            "trust": cand_trust,
                             "status": "deduped",
                             "proposal_id": None,
                         }
@@ -1753,6 +1844,8 @@ def run_capture(
                             "title": title,
                             "confidence": round(confidence, 3),
                             "quote": quote,
+                            "source_type": cand_source_type,
+                            "trust": cand_trust,
                             "status": "dry_run",
                             "proposal_id": None,
                         }
@@ -1776,6 +1869,8 @@ def run_capture(
                         path=resolved_str,
                         offset=turn_offset,
                         dedup_key=dedup_key,
+                        source_type=cand_source_type,
+                        trust=cand_trust,
                     )
                 except ValueError as exc:
                     result["errors"].append(f"Proposal blocked ({title}): {exc}")
@@ -1792,6 +1887,8 @@ def run_capture(
                         "title": title,
                         "confidence": round(confidence, 3),
                         "quote": quote,
+                        "source_type": created["source_type"],
+                        "trust": created["trust"],
                         "status": "created",
                         "proposal_id": created["id"],
                     }

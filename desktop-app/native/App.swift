@@ -149,7 +149,9 @@ final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRep
         let actions = [
             "snapshot", "setVaultPath", "test", "saveConfig", "capture", "createProposal",
             "editProposal", "reviewProposal", "ignoreProposal", "publish",
-            "archiveCard", "saveProjectMeta", "pickDirectory", "openExternal"
+            "archiveCard", "saveProjectMeta", "pickDirectory", "openExternal",
+            "get_health", "getHealth", "dismiss_gap", "dismissGap",
+            "mark_card_reviewed", "markCardReviewed"
         ]
         guard actions.contains(action) else { replyHandler(nil, "Unknown action"); return }
 

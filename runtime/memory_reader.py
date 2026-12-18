@@ -324,6 +324,47 @@ SCOPE_LABELS = {
     "shared/domain": "Domain Knowledge",
 }
 
+VALID_SOURCE_TYPES = ("owner", "external_ref")
+VALID_TRUST_LEVELS = ("verbatim", "summary")
+
+
+def normalize_source_type(
+    value: str | None, *, default: str = "owner", strict: bool = False
+) -> str:
+    raw = str(value or "").strip().casefold()
+    if not raw:
+        return default
+    if raw in VALID_SOURCE_TYPES:
+        return raw
+    if strict:
+        raise ValueError(
+            f"Invalid source_type: {value!r} (expected 'owner' or 'external_ref')."
+        )
+    return default
+
+
+def normalize_trust(
+    value: str | None,
+    *,
+    source_type: str = "owner",
+    default: str | None = None,
+    strict: bool = False,
+) -> str:
+    raw = str(value or "").strip().casefold()
+    if not raw:
+        if default is not None:
+            return default
+        return "summary" if source_type == "external_ref" else "verbatim"
+    if raw in VALID_TRUST_LEVELS:
+        return raw
+    if strict:
+        raise ValueError(
+            f"Invalid trust: {value!r} (expected 'verbatim' or 'summary')."
+        )
+    if default is not None:
+        return default
+    return "summary" if source_type == "external_ref" else "verbatim"
+
 
 @dataclass
 class ProjectInfo:
@@ -411,6 +452,28 @@ class Card:
     def subject_key(self) -> str:
         return str(self.meta.get("subject_key") or "")
 
+    @property
+    def source_type(self) -> str:
+        return normalize_source_type(
+            self.meta.get("source_type"), default="owner", strict=False
+        )
+
+    @property
+    def trust(self) -> str:
+        return normalize_trust(
+            self.meta.get("trust"),
+            source_type=self.source_type,
+            default="",
+            strict=False,
+        )
+
+    @property
+    def reviewed_at(self) -> str:
+        parsed = _parse_date(self.meta.get("reviewed_at"))
+        if parsed is not None:
+            return parsed.isoformat()
+        return self.effective_from
+
     def _in_date_range(self, day: date) -> bool:
         start = _parse_date(self.effective_from)
         end = _parse_date(self.effective_until)
@@ -465,10 +528,13 @@ class Card:
             "scope": self.scope,
             "status": self.status,
             "basis": str(self.meta.get("basis") or "owner_confirmed"),
+            "source_type": self.source_type,
+            "trust": self.trust,
             "summary": self.summary,
             "use_when": self.use_when,
             "effective_from": self.effective_from,
             "effective_until": self.effective_until,
+            "reviewed_at": self.reviewed_at,
             "supersedes": self.supersedes,
             "superseded_by": self.superseded_by,
             "subject_key": self.subject_key,
@@ -839,11 +905,17 @@ class VaultReader:
         scope: str = "",
         as_of: str | date | None = None,
         include_history: bool = False,
+        source_type: str = "",
     ) -> list[dict]:
         target_date = _parse_date(as_of) if as_of else date.today()
         if as_of and target_date is None:
             raise ValueError(f"Invalid date format, expected YYYY-MM-DD: {as_of}")
         target_scope = self._normalize_scope_filter(scope, project)
+        target_source_type = (
+            normalize_source_type(source_type, default="", strict=True)
+            if (source_type or "").strip()
+            else ""
+        )
         q = (query or "").strip()
         q_cf = q.casefold()
         exact_subjects = {
@@ -852,9 +924,11 @@ class VaultReader:
             if c.subject_key and c.subject_key.casefold() == q_cf
         }
 
-        results: list[tuple[int, str, dict]] = []
+        results: list[tuple[int, int, str, dict]] = []
         for card in self.cards.values():
             if target_scope and card.scope != target_scope:
+                continue
+            if target_source_type and card.source_type != target_source_type:
                 continue
             if exact_subjects and card.subject_key not in exact_subjects:
                 continue
@@ -867,10 +941,11 @@ class VaultReader:
             item = card.to_dict(include_body=True)
             item["applies"] = applies_flag
             item["score"] = score
-            results.append((score, card.effective_from, item))
+            owner_rank = 1 if card.source_type == "owner" else 0
+            results.append((score, owner_rank, card.effective_from, item))
 
-        results.sort(key=lambda row: (row[0], row[1], row[2]["id"]), reverse=True)
-        return [row[2] for row in results]
+        results.sort(key=lambda row: (row[0], row[1], row[2], row[3]["id"]), reverse=True)
+        return [row[3] for row in results]
 
     def read_card(self, card_id: str, project: str = "") -> dict:
         key = (card_id or "").strip()

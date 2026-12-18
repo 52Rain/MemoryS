@@ -34,11 +34,33 @@ MemoryS takes a different stance: **agents propose, humans publish.**
 |---|---|---|---|
 | **Human publish gate** | MCP tools read published cards and queue drafts for human review and Git-backed publication | Writes automatically | Writes automatically |
 | **Temporal rules (`as_of`)** | Native `effective_from` / `effective_until` & `supersedes` chains | Rarely supported | Limited |
-| **Quote provenance (`trace`)** | Every rule can link back to verbatim quotes in `SOURCES.md` | Opaque summaries | Chunk snippets |
+| **Provenance & trust** | Links rules to verbatim quotes in `SOURCES.md` (`trace`) and separates `owner` rules from `external_ref` / `summary` notes | Opaque summaries | Chunk snippets |
 | **Zero-dependency local recall** | Pure Python stdlib, `<50ms` zero-config universal recall (`UserPromptSubmit` / Antigravity `PreInvocation`), no Docker / vector DB | Often requires LLM calls | Cloud or local DB |
 | **Cross-client shared brain** | One Git/Obsidian vault shared across Claude Code, Codex, Antigravity, Cursor, etc. | Usually single-client | SDK-coupled |
 | **Optional Auto-Capture** | Incremental Codex / Claude Code / Antigravity session scanner with pre-LLM secret & opt-out redaction and negative-feedback dedup (`mem capture` or UI) | Unfiltered auto-write | Unfiltered auto-write |
+| **Health & gap audit** | Local SQLite recall stats & redacted zero-hit gap log; `mem health` and Console Hints flag hot-but-stale cards, gaps, and unverified refs | Blind accumulation | Usage metrics only |
 | **Review Console** | Native macOS app (Swift + WKWebView + Keychain) + cross-platform local Web UI | CLI / web only | Cloud dashboard |
+
+## Real-World Contrast: Bare LLM vs Plain RAG vs MemoryS
+
+All card IDs, dates, and quotes below come directly from `examples/demo-vault` (`projects/acme-billing/` and `SOURCES.md`), where the invoice grace period changed on **`2026-06-15`** (`d-acme-billing-grace-v1` → `d-acme-billing-grace-v2`).
+
+**The Audit Question:**
+> An Enterprise customer's annual invoice overdue on **`2026-05-01`** had API access suspended on **Day 10**. Another Enterprise annual invoice overdue on **`2026-07-01`** is now at **Day 10**. Was the May suspension premature, can we suspend the July account today, what applies to self-serve plans, and where is the original approval?
+
+| Approach | Response to the Same Question | What Breaks / Why It Holds |
+|---|---|---|
+| **Bare LLM** *(no memory)* | Guesses generic SaaS boilerplate (e.g. "Enterprise contracts typically allow 15–30 days; confirm with Finance"). | Has no access to Acme Billing's 7-day / 14-day cutoff or the `2026-06-15` rule change. |
+| **Plain RAG / Auto-Capture** *(chunk retrieval or in-place overwrite)* | Either retrieves both `"7-day"` and `"14-day"` chunks and retroactively flags the May 1 suspension as premature, or overwrote the v1 note in place—erasing `2026-06-14` as the historical cutoff and leaving only an unverified summary. | Semantic search blurs effective dates; mutable notes destroy rule history and drop verbatim provenance. |
+| **MemoryS** *(`as_of` + `supersedes` + `trace`)* | **May 1, 2026 (`d-acme-billing-grace-v1`, `2026-02-01`–`2026-06-14`):** 7-day grace period for all plans → Day-10 suspension was **valid**.<br>**July 1, 2026 (`d-acme-billing-grace-v2`, effective `2026-06-15`, supersedes `d-acme-billing-grace-v1`):** Enterprise gets **14 days**, self-serve stays **7 days** → **do not suspend** the Enterprise account on Day 10.<br>**Provenance (`SOURCES.md:8`, `ev-demo-03`, `Q2 Finance Review`, `owner`):** `"Starting June 15, extend the enterprise annual invoice grace period from 7 days to 14 days; self-serve stays at 7 days."` | `as_of` isolates the active card for each date, `supersedes` keeps the full lineage intact, and `trace` cites the verbatim confirmation quote. |
+
+**Reproduce this exact output locally** (right after `mem init --demo`):
+
+```bash
+mem search "grace period" --project acme-billing --as-of 2026-05-01   # -> d-acme-billing-grace-v1 (7 days, all plans)
+mem search "grace period" --project acme-billing --as-of 2026-07-01   # -> d-acme-billing-grace-v2 (Enterprise 14d, self-serve 7d)
+mem trace d-acme-billing-grace-v2                                     # -> SOURCES.md:8 (ev-demo-03, Q2 Finance Review)
+```
 
 ## Console Preview
 

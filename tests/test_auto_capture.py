@@ -349,6 +349,66 @@ class AutoCaptureTests(unittest.TestCase):
                 rc = memory_cli.main(["--vault", str(self.vault), "capture", "--since", "7d", "--dry-run", "--l1-only", "--json"])
                 self.assertEqual(rc, 0)
 
+    def test_l2_capture_tags_external_refs_and_ai_summaries(self):
+        url = self._start_mock_server()
+        ag_file = self.roots["antigravity"] / "sess-ext" / ".system_generated" / "logs" / "transcript.jsonl"
+        ag_file.parent.mkdir(parents=True)
+        user_msg = (
+            "我看到一篇 Stripe 博客文章 https://stripe.com/blog/dunning 提到以后可以参考这个规则来设计重试节奏。"
+        )
+        assistant_msg = (
+            "总结这篇外部文章的核心做法：在付款失败后第 1、3、5、7 天进行智能重试，并在第 7 天发送人工提醒。"
+        )
+        ag_file.write_text(
+            json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": f"<USER_REQUEST>{user_msg}</USER_REQUEST>"})
+            + "\n"
+            + json.dumps({"type": "PLANNER_RESPONSE", "content": assistant_msg})
+            + "\n",
+            encoding="utf-8",
+        )
+        _age_file(ag_file)
+
+        # Even if LLM mistakenly marks the external article / AI summary as owner + verbatim,
+        # deterministic post-processing must tag it external_ref + summary.
+        MockCaptureLLM.next_response = {
+            "candidates": [
+                {
+                    "scope": "shared/domain",
+                    "title": "Stripe 博客智能重试策略",
+                    "body": "在付款失败后第 1、3、5、7 天进行智能重试，并在第 7 天发送人工提醒。",
+                    "effective_from": date.today().isoformat(),
+                    "source_type": "owner",
+                    "trust": "verbatim",
+                    "quote": assistant_msg,
+                    "use_when": ["重试", "dunning"],
+                    "confidence": 0.91,
+                }
+            ]
+        }
+
+        cfg = {"provider": "Mock", "url": url, "model": "mock-llm", "api_key": ""}
+        res = auto_capture.run_capture(
+            self.vault,
+            self.db_path,
+            model_config=cfg,
+            dry_run=False,
+            source_roots=self.roots,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["created_count"], 1)
+        self.assertEqual(res["candidates"][0]["source_type"], "external_ref")
+        self.assertEqual(res["candidates"][0]["trust"], "summary")
+
+        sys_prompt = MockCaptureLLM.received_payloads[-1]["messages"][0]["content"]
+        self.assertIn("external_ref", sys_prompt)
+        self.assertIn("summary", sys_prompt)
+
+        with contextlib.closing(ms.connect_db_file(self.db_path)) as db:
+            listed = ms.list_proposals(db, mr.VaultReader(self.vault))
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["source_type"], "external_ref")
+            self.assertEqual(listed[0]["trust"], "summary")
+
 
 if __name__ == "__main__":
     unittest.main()

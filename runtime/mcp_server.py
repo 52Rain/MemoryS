@@ -63,6 +63,11 @@ TOOLS = [
                     "type": "boolean",
                     "description": "Include superseded and archived cards (default false)",
                 },
+                "source_type": {
+                    "type": "string",
+                    "enum": ["owner", "external_ref"],
+                    "description": "Optional source provenance filter ('owner' for binding rules, 'external_ref' for external reference notes)",
+                },
             },
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
@@ -129,6 +134,16 @@ TOOLS = [
                     "type": "string",
                     "description": "Optional submitting client name (e.g. Claude Code, Codex, Antigravity, Cursor)",
                 },
+                "source_type": {
+                    "type": "string",
+                    "enum": ["owner", "external_ref"],
+                    "description": "Optional provenance type: 'owner' (binding owner-confirmed rule, default) or 'external_ref' (external article/reference material)",
+                },
+                "trust": {
+                    "type": "string",
+                    "enum": ["verbatim", "summary"],
+                    "description": "Optional trust level: 'verbatim' (direct confirmation/quote) or 'summary' (synthesized/organized summary)",
+                },
             },
             "required": ["scope", "title", "body"],
         },
@@ -147,18 +162,53 @@ def handle_tool_call(
     vault = resolve_vault(vault_path, read_fallback=name != "memory_propose")
     if name == "memory_search":
         reader = VaultReader(vault)
+        query_str = str(args.get("query") or "")
+        project_str = str(args.get("project") or "")
+        scope_str = str(args.get("scope") or "")
         items = reader.search(
-            query=str(args.get("query") or ""),
-            project=str(args.get("project") or ""),
-            scope=str(args.get("scope") or ""),
+            query=query_str,
+            project=project_str,
+            scope=scope_str,
             as_of=str(args.get("as_of") or "") or None,
             include_history=bool(args.get("include_history", False)),
+            source_type=str(args.get("source_type") or ""),
         )
+        data_dir = app_data_dir or store.app_data_dir()
+        if query_str.strip():
+            if items:
+                store.record_card_recalls(
+                    [c["id"] for c in items[:5]],
+                    data_dir=data_dir,
+                    timeout=0.05,
+                    best_effort=True,
+                )
+            else:
+                scope_hint = reader._normalize_scope_filter(scope_str, project_str)
+                store.record_retrieval_gap(
+                    query_str,
+                    scope_hint=scope_hint,
+                    source="mcp_search",
+                    data_dir=data_dir,
+                    timeout=0.05,
+                    best_effort=True,
+                )
         return {"count": len(items), "cards": items}
 
     if name == "memory_read":
         reader = VaultReader(vault)
-        return reader.read_card(str(args.get("card_id") or ""))
+        res = reader.read_card(
+            str(args.get("card_id") or ""),
+            project=str(args.get("project") or ""),
+        )
+        if res.get("id") and res["id"] != "handoff":
+            data_dir = app_data_dir or store.app_data_dir()
+            store.record_card_recalls(
+                [str(res["id"])],
+                data_dir=data_dir,
+                timeout=0.05,
+                best_effort=True,
+            )
+        return res
 
     if name == "memory_trace":
         reader = VaultReader(vault)
@@ -178,6 +228,8 @@ def handle_tool_call(
                 quote=str(args.get("quote") or ""),
                 use_when=args.get("use_when") or [],
                 client=str(args.get("client") or "Agent MCP"),
+                source_type=str(args.get("source_type") or ""),
+                trust=str(args.get("trust") or ""),
             )
         return {
             "status": "queued",
@@ -186,6 +238,8 @@ def handle_tool_call(
             "scope": created["scope"],
             "title": created["title"],
             "effective_from": created["effective_from"],
+            "source_type": created["source_type"],
+            "trust": created["trust"],
             "message": "Queued in MemoryS review inbox (pending). Review and publish in MemoryS UI to commit to the vault.",
         }
 

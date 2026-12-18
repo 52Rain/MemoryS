@@ -1,14 +1,19 @@
 """Cross-platform unit tests for zero-config universal recall, Antigravity PreInvocation hook, and MCP fast-path."""
 from __future__ import annotations
 
+import contextlib
 from datetime import date
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 from runtime import mcp_server, memory_cli, memory_reader as mr, memory_store as ms, service_library as lib
@@ -37,12 +42,17 @@ class ZeroConfigRecallTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name).resolve()
+        self.data_dir = self.base / "app-data"
+        self.data_dir.mkdir()
+        self.env = patch.dict(os.environ, {"MEMORYS_APP_DATA": str(self.data_dir)})
+        self.env.start()
         self.vault = ms.init_vault(self.base / "vault", with_demo=False)
         self.other_dir = self.base / "unrelated-dir"
         self.other_dir.mkdir()
         self.today = date.today().isoformat()
 
     def tearDown(self):
+        self.env.stop()
         self.tmp.cleanup()
 
     def test_zero_config_project_card_recalled_from_unrelated_dir(self):
@@ -295,6 +305,119 @@ class ZeroConfigRecallTests(unittest.TestCase):
         propose_tool = next(t for t in mcp_server.TOOLS if t["name"] == "memory_propose")
         self.assertIn("one-off Q&A", propose_tool["description"])
         self.assertIn("secrets", propose_tool["description"])
+
+    def test_recall_hook_provenance_annotation_and_owner_tie_break(self):
+        _write_card(
+            self.vault,
+            "notes/domain/k-ext-retry.md",
+            {
+                "id": "k-z-ext-retry",
+                "kind": "domain",
+                "scope": "shared/domain",
+                "status": "active",
+                "source_type": "external_ref",
+                "trust": "summary",
+                "summary": "Invoice retry policy",
+                "use_when": ["invoice retry policy"],
+                "effective_from": self.today,
+            },
+            "External blog summary: retry invoices three times.",
+        )
+        _write_card(
+            self.vault,
+            "notes/domain/k-own-retry.md",
+            {
+                "id": "k-a-own-retry",
+                "kind": "domain",
+                "scope": "shared/domain",
+                "status": "active",
+                "source_type": "owner",
+                "trust": "verbatim",
+                "summary": "Invoice retry policy",
+                "use_when": ["invoice retry policy"],
+                "effective_from": self.today,
+            },
+            "Company confirmed rule: retry invoices at 24h and 72h.",
+        )
+
+        out = recall(
+            {"prompt": "What is our invoice retry policy?", "cwd": str(self.other_dir)},
+            self.vault,
+            app_data_dir=self.data_dir,
+        )
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        # Owner card wins tie-break even though card_id "k-a-..." sorts below "k-z-..."
+        self.assertLess(ctx.index("k-a-own-retry"), ctx.index("k-z-ext-retry"))
+        self.assertIn("external_ref", ctx)
+        self.assertIn("reference only, not a binding owner rule", ctx)
+        self.assertIn("do NOT treat them as binding owner-confirmed rules", ctx)
+        self.assertIn("- [k-a-own-retry] Invoice retry policy", ctx)
+
+    def test_recall_hook_telemetry_privacy_guard_and_locked_db_resilience(self):
+        # Substantive zero-hit query logs gap; trivial chatter & secrets are dropped
+        self.assertEqual(
+            recall({"prompt": "hi", "cwd": str(self.other_dir)}, self.vault, app_data_dir=self.data_dir),
+            {},
+        )
+        self.assertEqual(
+            recall(
+                {"prompt": "Check token sk-proj1234567890abcdef123456 billing policy", "cwd": str(self.other_dir)},
+                self.vault,
+                app_data_dir=self.data_dir,
+            ),
+            {},
+        )
+        self.assertEqual(
+            recall(
+                {"prompt": "企业退款口径是什么，请不要记录这个问题", "cwd": str(self.other_dir)},
+                self.vault,
+                app_data_dir=self.data_dir,
+            ),
+            {},
+        )
+        self.assertEqual(
+            recall(
+                {"prompt": "What is our enterprise SLA credit escalation policy?", "cwd": str(self.other_dir)},
+                self.vault,
+                app_data_dir=self.data_dir,
+            ),
+            {},
+        )
+        with contextlib.closing(ms.connect_db(self.data_dir)) as db:
+            gaps = db.execute("SELECT query_text, source, miss_count FROM retrieval_gaps").fetchall()
+            self.assertEqual(len(gaps), 1)
+            self.assertEqual(gaps[0]["source"], "recall_hook")
+            self.assertIn("SLA credit escalation", gaps[0]["query_text"])
+
+        # Locked workspace.sqlite3 must NEVER fail or stall recall_hook
+        _write_card(
+            self.vault,
+            "notes/preferences/p-style.md",
+            {
+                "id": "p-style",
+                "kind": "preference",
+                "scope": "shared/preferences",
+                "status": "active",
+                "summary": "Short replies",
+                "effective_from": self.today,
+            },
+            "Keep replies concise.",
+        )
+        blocker = sqlite3.connect(self.data_dir / "workspace.sqlite3", isolation_level=None)
+        self.addCleanup(blocker.close)
+        blocker.execute("BEGIN EXCLUSIVE")
+        try:
+            t0 = time.monotonic()
+            out = recall(
+                {"prompt": "What is our billing dunning workflow?", "cwd": str(self.other_dir)},
+                self.vault,
+                app_data_dir=self.data_dir,
+            )
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertIn("Keep replies concise", out["hookSpecificOutput"]["additionalContext"])
+            self.assertLess(elapsed_ms, 500.0)
+        finally:
+            blocker.execute("ROLLBACK")
 
 
 if __name__ == "__main__":

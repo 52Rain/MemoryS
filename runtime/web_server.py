@@ -18,7 +18,7 @@ import secrets
 import socket
 import subprocess
 import sys
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 import webbrowser
 
 _RUNTIME = Path(__file__).resolve().parent
@@ -142,10 +142,41 @@ def create_server(
             self._send(403, b"Invalid Host", "text/plain")
             return False
 
+        def _valid_token(self) -> bool:
+            if self.headers.get("X-MemoryS-Token") != token:
+                self._send(403, b'{"ok":false,"error":"Invalid session token"}', MIME_TYPES[".json"])
+                return False
+            return True
+
+        def _valid_origin(self) -> bool:
+            origins = self.headers.get_all("Origin")
+            hostname = urlsplit("//" + self.headers["Host"]).hostname
+            authority = "[::1]" if hostname == "::1" else hostname
+            if origins is not None and origins != [f"http://{authority}:{self.server.server_port}"]:
+                self._send(403, b'{"ok":false,"error":"Cross-origin request blocked"}', MIME_TYPES[".json"])
+                return False
+            return True
+
         def do_GET(self) -> None:
             if not self._valid_host():
                 return
             parsed = urlsplit(self.path)
+            if parsed.path == "/api/health":
+                if not self._valid_token() or not self._valid_origin():
+                    return
+                try:
+                    qs = parse_qs(parsed.query)
+                    args: dict = {}
+                    if "stale_days" in qs and qs["stale_days"]:
+                        args["stale_days"] = qs["stale_days"][0]
+                    with contextlib.closing(b.connect(base_data)) as db, workspace_lock(base_data):
+                        data = b.dispatch(db, "get_health", args, "", vault=vault)
+                    body = json.dumps({"ok": True, "data": data}, ensure_ascii=False).encode("utf-8")
+                    self._send(200, body, MIME_TYPES[".json"])
+                except Exception as exc:
+                    body = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8")
+                    self._send(200, body, MIME_TYPES[".json"])
+                return
             rel = parsed.path.lstrip("/")
             if rel in ("", "index.html"):
                 self._send(200, build_index_html(), MIME_TYPES[".html"])
@@ -164,26 +195,31 @@ def create_server(
             nonlocal vault
             if not self._valid_host():
                 return
-            if urlsplit(self.path).path != "/api/rpc":
+            post_path = urlsplit(self.path).path
+            if post_path not in {"/api/rpc", "/api/health/gaps/dismiss", "/api/cards/mark-reviewed"}:
                 self._send(404, b'{"ok":false,"error":"Not found"}', MIME_TYPES[".json"])
                 return
-            if self.headers.get("X-MemoryS-Token") != token:
-                self._send(403, b'{"ok":false,"error":"Invalid session token"}', MIME_TYPES[".json"])
-                return
-            origins = self.headers.get_all("Origin")
-            hostname = urlsplit("//" + self.headers["Host"]).hostname
-            authority = "[::1]" if hostname == "::1" else hostname
-            if origins is not None and origins != [f"http://{authority}:{self.server.server_port}"]:
-                self._send(403, b'{"ok":false,"error":"Cross-origin request blocked"}', MIME_TYPES[".json"])
+            if not self._valid_token() or not self._valid_origin():
                 return
 
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 <= length <= 2_000_000:
                     raise ValueError("Request payload too large.")
-                req = json.loads(self.rfile.read(length).decode("utf-8"))
-                action = str(req.get("action") or "")
-                args = dict(req.get("args") or {})
+                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                req = json.loads(raw_body) if raw_body.strip() else {}
+                if not isinstance(req, dict):
+                    raise ValueError("Request body must be a JSON object.")
+
+                if post_path == "/api/health/gaps/dismiss":
+                    action = "dismiss_gap"
+                    args = dict(req)
+                elif post_path == "/api/cards/mark-reviewed":
+                    action = "mark_card_reviewed"
+                    args = dict(req)
+                else:
+                    action = str(req.get("action") or "")
+                    args = dict(req.get("args") or {})
                 entered_key = str(args.pop("key", "") or "").strip()
 
                 with contextlib.closing(b.connect(base_data)) as db:

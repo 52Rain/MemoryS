@@ -34,11 +34,33 @@ MemoryS 选择一条更克制的路线：**Agent 只能提案，人类确认发�
 |---|---|---|---|
 | 人工发布 | MCP 工具读取正式卡片、提交草稿。用户审阅后发布，Git 记录变更 | 自动写入 | 自动写入 |
 | 按日期查询 | 支持生效日、截止日和卡片替代链 | 较少支持 | 支持有限 |
-| 原话溯源 | 每条规则都可以关联到 `SOURCES.md` 中的原话 | 通常仅保留摘要 | 返回文本片段 |
+| 溯源与来源分级 | 关联 `SOURCES.md` 原话（`trace`），并用 `source_type` / `trust` 区分本人拍板规则与外部参考摘要 | 通常仅保留摘要 | 返回文本片段 |
 | 零配置本地召回 | 纯 Python 标准库，`<50ms` 全卡按相关性召回（支持 `UserPromptSubmit` 与 Antigravity `PreInvocation`），无需登记目录 | 常需调用模型 | 依赖云端或本地数据库 |
 | 跨客户端共享 | Claude Code、Codex、Antigravity、Cursor 等共用一个 Vault | 通常限于单个客户端 | 取决于 SDK |
 | 可选自动发现待审 | 增量扫描 Codex / Claude Code / Antigravity 会话日志，外发前本地脱敏与禁记拦截，已忽略草稿不再复提 | 直接自动落库 | 直接自动落库 |
+| 轻量健康体检 | 本地 SQLite 记录召回与脱敏后的检索缺口；`mem health` 与控制台提示高频旧卡、检索缺口和待核对外部摘要 | 只进不出，越用越脏 | 多为云端用量统计 |
 | 审阅控制台 | macOS 原生应用和跨平台本地 Web 界面 | CLI 或 Web | 云端管理界面 |
+
+## 真题前后对照：无记忆 LLM vs 普通 RAG vs MemoryS
+
+下面所有卡片 ID、日期与原话都来自 `examples/demo-vault`（`projects/acme-billing/` 与 `SOURCES.md`）。该示例在 **`2026-06-15`** 调整过一次年付账单宽限期规则（`d-acme-billing-grace-v1` → `d-acme-billing-grace-v2`）。
+
+**测试问题：**
+> 排查两笔企业版年付逾期账单：一笔在 **`2026-05-01`** 逾期，第 **10 天**被停掉了 API；另一笔在 **`2026-07-01`** 逾期，今天也到了第 **10 天**。5 月那笔算误停吗？7 月这笔今天能停吗？自助版按几天算？规则改动是谁拍板的？
+
+| 方案 | 同一道题的回答表现 | 问题出在哪 / 为什么稳 |
+|---|---|---|
+| **无记忆 LLM** | 照行业常识编一套口径（如“企业客户通常有 15～30 天宽限期，建议找财务核实”）。 | 完全不知道 Acme Billing 的 7 天 / 14 天红线，也不知道 `2026-06-15` 改过规则。 |
+| **普通 RAG / 自动采集记忆** | 要么同时召回「7 天」和「14 天」两段文本，拿 6 月的新规倒推 5 月并误判 5 月停机违规；要么新规直接覆盖旧笔记，把 `2026-06-14` 这条时间分界线抹平，只剩一段没法对账的摘要。 | 向量相似度分不清生效日期；原地覆盖会毁掉历史口径和原始确认记录。 |
+| **MemoryS**（`as_of` + `supersedes` + `trace`） | **2026-05-01（命中 `d-acme-billing-grace-v1`，生效期 `2026-02-01`～`2026-06-14`）：** 全版本统一 7 天宽限期 → 第 10 天停机**合规，不算误停**。<br>**2026-07-01（命中 `d-acme-billing-grace-v2`，`2026-06-15` 起生效，替代 `d-acme-billing-grace-v1`）：** 企业版延长至 **14 天**，自助版维持 **7 天** → 企业版第 10 天**不能停机**。<br>**原话溯源（`SOURCES.md:8`，`ev-demo-03`，`Q2 Finance Review`，`owner`）：** `"Starting June 15, extend the enterprise annual invoice grace period from 7 days to 14 days; self-serve stays at 7 days."` | 按历史日期过滤只返回当时生效的卡片，`supersedes` 保留完整替代链，`trace` 直接锚定拍板原话。 |
+
+**本地 3 行命令直接复现**（执行 `mem init --demo` 后即可运行）：
+
+```bash
+mem search "grace period" --project acme-billing --as-of 2026-05-01   # -> d-acme-billing-grace-v1（全版本 7 天）
+mem search "grace period" --project acme-billing --as-of 2026-07-01   # -> d-acme-billing-grace-v2（企业版 14 天，自助版 7 天）
+mem trace d-acme-billing-grace-v2                                     # -> SOURCES.md:8（ev-demo-03，Q2 Finance Review）
+```
 
 ## 控制台预览
 
