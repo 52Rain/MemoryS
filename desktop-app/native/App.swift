@@ -183,17 +183,6 @@ final class Host: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithRep
             if !opened { NSWorkspace.shared.open(fileURL) }
             replyHandler(["ok": true], nil); return
         }
-        if action == "publish" {
-            let n = (args["ids"] as? [String])?.count ?? 0
-            let alert = NSAlert()
-            alert.messageText = "Publish \(n) memory item(s)?"
-            alert.informativeText = "Confirmed cards will be written to your MemoryS vault and committed to Git."
-            alert.addButton(withTitle: "Publish")
-            alert.addButton(withTitle: "Cancel")
-            if alert.runModal() != .alertFirstButtonReturn {
-                replyHandler(["cancelled": true], nil); return
-            }
-        }
 
         let input = args
         let targetQueue = (action == "capture") ? captureQueue : queue

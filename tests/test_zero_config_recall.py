@@ -403,21 +403,22 @@ class ZeroConfigRecallTests(unittest.TestCase):
             },
             "Keep replies concise.",
         )
-        blocker = sqlite3.connect(self.data_dir / "workspace.sqlite3", isolation_level=None)
-        self.addCleanup(blocker.close)
-        blocker.execute("BEGIN EXCLUSIVE")
-        try:
-            t0 = time.monotonic()
-            out = recall(
-                {"prompt": "What is our billing dunning workflow?", "cwd": str(self.other_dir)},
-                self.vault,
-                app_data_dir=self.data_dir,
-            )
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            self.assertIn("Keep replies concise", out["hookSpecificOutput"]["additionalContext"])
-            self.assertLess(elapsed_ms, 500.0)
-        finally:
-            blocker.execute("ROLLBACK")
+        with contextlib.closing(
+            sqlite3.connect(self.data_dir / "workspace.sqlite3", isolation_level=None)
+        ) as blocker:
+            blocker.execute("BEGIN EXCLUSIVE")
+            try:
+                t0 = time.monotonic()
+                out = recall(
+                    {"prompt": "What is our billing dunning workflow?", "cwd": str(self.other_dir)},
+                    self.vault,
+                    app_data_dir=self.data_dir,
+                )
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                self.assertIn("Keep replies concise", out["hookSpecificOutput"]["additionalContext"])
+                self.assertLess(elapsed_ms, 500.0)
+            finally:
+                blocker.execute("ROLLBACK")
 
 
 if __name__ == "__main__":
